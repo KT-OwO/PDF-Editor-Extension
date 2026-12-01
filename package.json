@@ -1,0 +1,255 @@
+{
+  "name": "vscode-pdf-editor",
+  "displayName": "PDF Editor",
+  "description": "A private, offline PDF viewer and editor for Visual Studio Code.",
+  "version": "0.1.0",
+  "publisher": "local-pdf-tools",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KT-OwO/PDF-Editor-Extension.git"
+  },
+  "homepage": "https://github.com/KT-OwO/PDF-Editor-Extension#readme",
+  "bugs": {
+    "url": "https://github.com/KT-OwO/PDF-Editor-Extension/issues"
+  },
+  "license": "MIT",
+  "icon": "icon/pdf-editer-icon.png",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "keywords": [
+    "pdf",
+    "editor",
+    "annotation",
+    "offline"
+  ],
+  "activationEvents": [
+    "onCustomEditor:pdfEditor.editor"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "compile": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "package": "npm run check && npm run test && npm run compile && vsce package"
+  },
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "pdfEditor.editor",
+        "displayName": "PDF Editor",
+        "selector": [
+          {
+            "filenamePattern": "*.pdf"
+          }
+        ],
+        "priority": "default"
+      }
+    ],
+    "commands": [
+      {
+        "command": "pdfEditor.new",
+        "title": "PDF Editor: New PDF",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "pdfEditor.open",
+        "title": "PDF Editor: Open PDF"
+      },
+      {
+        "command": "pdfEditor.save",
+        "title": "PDF Editor: Save",
+        "icon": "$(save)"
+      },
+      {
+        "command": "pdfEditor.saveAs",
+        "title": "PDF Editor: Save As..."
+      },
+      {
+        "command": "pdfEditor.undo",
+        "title": "PDF Editor: Undo",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "pdfEditor.redo",
+        "title": "PDF Editor: Redo",
+        "icon": "$(redo)"
+      },
+      {
+        "command": "pdfEditor.find",
+        "title": "PDF Editor: Find",
+        "icon": "$(search)"
+      },
+      {
+        "command": "pdfEditor.zoomIn",
+        "title": "PDF Editor: Zoom In",
+        "icon": "$(zoom-in)"
+      },
+      {
+        "command": "pdfEditor.zoomOut",
+        "title": "PDF Editor: Zoom Out",
+        "icon": "$(zoom-out)"
+      },
+      {
+        "command": "pdfEditor.merge",
+        "title": "PDF Editor: Merge PDFs"
+      },
+      {
+        "command": "pdfEditor.split",
+        "title": "PDF Editor: Extract / Split Pages"
+      },
+      {
+        "command": "pdfEditor.metadata",
+        "title": "PDF Editor: Edit Metadata"
+      },
+      {
+        "command": "pdfEditor.replaceAll",
+        "title": "PDF Editor: Replace All Text"
+      },
+      {
+        "command": "pdfEditor.flattenForms",
+        "title": "PDF Editor: Flatten Forms"
+      },
+      {
+        "command": "pdfEditor.resizePage",
+        "title": "PDF Editor: Resize Current Page"
+      },
+      {
+        "command": "pdfEditor.cropPage",
+        "title": "PDF Editor: Crop Current Page"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "pdfEditor.open",
+          "when": "resourceExtname == .pdf",
+          "group": "navigation"
+        },
+        {
+          "command": "pdfEditor.merge",
+          "when": "resourceExtname == .pdf",
+          "group": "pdfEditor"
+        },
+        {
+          "command": "pdfEditor.split",
+          "when": "resourceExtname == .pdf",
+          "group": "pdfEditor"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "pdfEditor.find",
+          "when": "activeCustomEditorId == pdfEditor.editor",
+          "group": "navigation"
+        },
+        {
+          "command": "pdfEditor.save",
+          "when": "activeCustomEditorId == pdfEditor.editor",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "pdfEditor.save",
+        "key": "ctrl+s",
+        "mac": "cmd+s",
+        "when": "activeCustomEditorId == pdfEditor.editor"
+      },
+      {
+        "command": "pdfEditor.find",
+        "key": "ctrl+f",
+        "mac": "cmd+f",
+        "when": "activeCustomEditorId == pdfEditor.editor"
+      },
+      {
+        "command": "pdfEditor.undo",
+        "key": "ctrl+z",
+        "mac": "cmd+z",
+        "when": "activeCustomEditorId == pdfEditor.editor"
+      },
+      {
+        "command": "pdfEditor.redo",
+        "key": "ctrl+y",
+        "mac": "cmd+shift+z",
+        "when": "activeCustomEditorId == pdfEditor.editor"
+      },
+      {
+        "command": "pdfEditor.zoomIn",
+        "key": "ctrl+=",
+        "mac": "cmd+=",
+        "when": "activeCustomEditorId == pdfEditor.editor"
+      },
+      {
+        "command": "pdfEditor.zoomOut",
+        "key": "ctrl+-",
+        "mac": "cmd+-",
+        "when": "activeCustomEditorId == pdfEditor.editor"
+      }
+    ],
+    "configuration": {
+      "title": "PDF Editor",
+      "properties": {
+        "pdfEditor.defaultZoom": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.25,
+          "maximum": 5,
+          "description": "Initial zoom ratio."
+        },
+        "pdfEditor.renderQuality": {
+          "type": "number",
+          "default": 1.5,
+          "minimum": 1,
+          "maximum": 3,
+          "description": "Canvas pixel density multiplier."
+        },
+        "pdfEditor.showThumbnails": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show page thumbnails when an editor opens."
+        },
+        "pdfEditor.locale": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "en",
+            "ja"
+          ],
+          "default": "auto",
+          "description": "Editor UI language."
+        },
+        "pdfEditor.maxFileSizeMB": {
+          "type": "number",
+          "default": 200,
+          "minimum": 1,
+          "description": "Warn before loading a larger PDF."
+        },
+        "pdfEditor.backupEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow VS Code hot-exit backups for unsaved PDF edits."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "@pdf-lib/fontkit": "^1.1.1",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^4.10.38"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.95.0",
+    "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

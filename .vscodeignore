@@ -1,0 +1,11 @@
+.git/**
+.github/**
+.vscode/**
+src/**
+tests/**
+docs/**
+PLAN.md
+tsconfig.json
+esbuild.mjs
+node_modules/**
+dist/*.map

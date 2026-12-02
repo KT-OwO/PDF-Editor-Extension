@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import fontkit from '@pdf-lib/fontkit';
-import { PDFDocument, PDFPage, PDFFont, StandardFonts, degrees, rgb } from 'pdf-lib';
+import { CustomFontSubsetEmbedder, PDFArray, PDFContext, PDFDict, PDFDocument, PDFName, PDFPage, PDFFont, PDFRawStream, StandardFonts, decodePDFRawStream, degrees, rgb } from 'pdf-lib';
 import type { MetadataPatch, PdfObject, PdfOperation } from '../../domain/models';
 import type { PdfEngine } from '../../domain/pdfEngine';
 
@@ -15,9 +15,59 @@ function decodeDataUrl(value: string): { mime: string; bytes: Uint8Array } {
   return { mime: match[1], bytes: new Uint8Array(Buffer.from(match[2], 'base64')) };
 }
 
+function embeddedFontStream(resources: PDFDict | undefined, name: string, visited = new Set<PDFDict>()): PDFRawStream | undefined {
+  if (!resources || visited.has(resources)) return;
+  visited.add(resources);
+  const fonts = resources.lookup(PDFName.of('Font'));
+  if (fonts instanceof PDFDict) {
+    for (const key of fonts.keys()) {
+      const font = fonts.lookup(key);
+      if (!(font instanceof PDFDict)) continue;
+      const baseFont = font.lookup(PDFName.of('BaseFont'));
+      if (!(baseFont instanceof PDFName) || baseFont.decodeText() !== name) continue;
+      const descendants = font.lookup(PDFName.of('DescendantFonts'));
+      const face = descendants instanceof PDFArray && descendants.size() ? descendants.lookup(0) : font;
+      if (!(face instanceof PDFDict)) continue;
+      const descriptor = face.lookup(PDFName.of('FontDescriptor'));
+      if (!(descriptor instanceof PDFDict)) continue;
+      for (const entry of ['FontFile2', 'FontFile3']) {
+        const stream = descriptor.lookup(PDFName.of(entry));
+        if (stream instanceof PDFRawStream) return stream;
+      }
+    }
+  }
+  const xObjects = resources.lookup(PDFName.of('XObject'));
+  if (xObjects instanceof PDFDict) {
+    for (const key of xObjects.keys()) {
+      const form = xObjects.lookup(key);
+      if (!(form instanceof PDFRawStream) || form.dict.lookup(PDFName.of('Subtype')) !== PDFName.of('Form')) continue;
+      const nested = form.dict.lookup(PDFName.of('Resources'));
+      if (nested instanceof PDFDict) {
+        const stream = embeddedFontStream(nested, name, visited);
+        if (stream) return stream;
+      }
+    }
+  }
+}
+
+const pdfFontkit = {
+  create(data: Uint8Array) {
+    const font = fontkit.create(data);
+    const faces = (font as typeof font & { fonts?: Array<typeof font> }).fonts;
+    return faces?.[0] ?? font;
+  },
+};
+
+function supportsText(characterSet: number[], text: string): boolean {
+  const supported = new Set(characterSet);
+  return [...text].every(character => /[\t\r\n]/.test(character) || supported.has(character.codePointAt(0)!));
+}
+
 export class PdfLibEngine implements PdfEngine {
   private document?: PDFDocument;
-  private regularFont?: PDFFont;
+  private localFonts = new Map<string, PDFFont>();
+  private standardFonts = new Map<StandardFonts, PDFFont>();
+  private embeddedFonts = new Map<PDFRawStream, PDFFont>();
   private objects = new Map<string, PdfObject>();
   private removedObjects = new Map<string, PdfObject>();
   private sourcePages: Array<number | null> = [];
@@ -25,13 +75,7 @@ export class PdfLibEngine implements PdfEngine {
 
   async open(data: Uint8Array): Promise<void> {
     this.document = await PDFDocument.load(data, { ignoreEncryption: false, updateMetadata: false });
-    this.document.registerFontkit({
-      create(data) {
-        const font = fontkit.create(data);
-        const faces = (font as typeof font & { fonts?: Array<typeof font> }).fonts;
-        return faces?.[0] ?? font;
-      },
-    });
+    this.document.registerFontkit(pdfFontkit);
     this.sourcePages = this.document.getPageIndices();
   }
 
@@ -192,7 +236,7 @@ export class PdfLibEngine implements PdfEngine {
     switch (object.type) {
       case 'text':
       case 'comment': {
-        const font = await this.getFont(object.text, object.fontFamily);
+        const font = await this.getFont(object.text, object.fontFamily, page);
         const size = object.fontSize ?? 14;
         page.drawText(object.type === 'comment' ? `Note: ${object.text ?? ''}` : object.text ?? '', {
           x: object.x, y: object.y, size, font, color: color(object.color), ...common,
@@ -208,11 +252,23 @@ export class PdfLibEngine implements PdfEngine {
         break;
       }
       case 'rectangle':
-      case 'highlight':
-        page.drawRectangle({ x: object.x, y: object.y, width: object.width, height: object.height, color: color(object.fillColor ?? (object.type === 'highlight' ? '#fff000' : '#ffffff')), borderColor: color(object.strokeColor), borderWidth: object.strokeWidth ?? 1, opacity: object.type === 'highlight' ? 0.35 : common.opacity, rotate: common.rotate });
+      case 'highlight': {
+        const fill = object.fillColor ?? (object.type === 'highlight' ? '#fff000' : undefined);
+        page.drawRectangle({
+          x: object.x, y: object.y, width: object.width, height: object.height,
+          color: fill ? color(fill) : undefined,
+          borderColor: color(object.strokeColor), borderWidth: object.strokeWidth ?? 1,
+          opacity: object.type === 'highlight' ? 0.35 : common.opacity, rotate: common.rotate,
+        });
         break;
+      }
       case 'ellipse':
-        page.drawEllipse({ x: object.x + object.width / 2, y: object.y + object.height / 2, xScale: object.width / 2, yScale: object.height / 2, color: color(object.fillColor ?? '#ffffff'), borderColor: color(object.strokeColor), borderWidth: object.strokeWidth ?? 1, opacity: common.opacity });
+        page.drawEllipse({
+          x: object.x + object.width / 2, y: object.y + object.height / 2,
+          xScale: object.width / 2, yScale: object.height / 2,
+          color: object.fillColor ? color(object.fillColor) : undefined,
+          borderColor: color(object.strokeColor), borderWidth: object.strokeWidth ?? 1, opacity: common.opacity,
+        });
         break;
       case 'line':
       case 'arrow':
@@ -223,8 +279,15 @@ export class PdfLibEngine implements PdfEngine {
         const end = { x: object.x + object.width, y: object.y + object.height };
         page.drawLine({ start, end, thickness, color: color(object.strokeColor ?? object.color), opacity: common.opacity });
         if (object.type === 'arrow') {
+          const headLength = Math.min(12, Math.hypot(end.x - start.x, end.y - start.y) / 2);
           const angle = Math.atan2(end.y - start.y, end.x - start.x);
-          for (const delta of [-0.55, 0.55]) page.drawLine({ start: end, end: { x: end.x - 12 * Math.cos(angle + delta), y: end.y - 12 * Math.sin(angle + delta) }, thickness, color: color(object.strokeColor) });
+          for (const delta of [-0.55, 0.55]) {
+            page.drawLine({
+              start: end,
+              end: { x: end.x - headLength * Math.cos(angle + delta), y: end.y - headLength * Math.sin(angle + delta) },
+              thickness, color: color(object.strokeColor ?? object.color), opacity: common.opacity,
+            });
+          }
         }
         break;
       }
@@ -239,20 +302,65 @@ export class PdfLibEngine implements PdfEngine {
     }
   }
 
-  private async getFont(text = '', family?: string): Promise<PDFFont> {
-    const doc = this.requireDocument();
-    if (!/[^\x00-\x7f]/.test(text)) {
-      const requested = Object.values(StandardFonts).find(font => font === family && font !== StandardFonts.Symbol && font !== StandardFonts.ZapfDingbats);
-      return doc.embedFont(requested ?? StandardFonts.Helvetica);
+  private async standardFont(family: StandardFonts): Promise<PDFFont> {
+    const cached = this.standardFonts.get(family);
+    if (cached) return cached;
+    const font = await this.requireDocument().embedFont(family);
+    this.standardFonts.set(family, font);
+    return font;
+  }
+
+  private async tryEmbedFont(data: Uint8Array, text: string): Promise<PDFFont | undefined> {
+    try {
+      const face = pdfFontkit.create(data);
+      if (!supportsText(face.characterSet, text)) return;
+
+      // pdf-lib registers fonts before writing their descriptors. Probe in an independent
+      // context so a subset that fails during serialization cannot break the output PDF.
+      const probe = await CustomFontSubsetEmbedder.for({ create: () => face }, data);
+      probe.encodeText(text.replace(/[\t\r\n]/g, ''));
+      await probe.embedIntoContext(PDFContext.create());
+      return await this.requireDocument().embedFont(data, { subset: true });
+    } catch {
+      return undefined;
     }
-    if (this.regularFont) return this.regularFont;
+  }
+
+  private async getFont(text = '', family?: string, page?: PDFPage): Promise<PDFFont> {
+    if (family && page) {
+      const stream = embeddedFontStream(page.node.Resources(), family);
+      if (stream) {
+        try {
+          let font = this.embeddedFonts.get(stream);
+          if (!font) {
+            font = await this.tryEmbedFont(decodePDFRawStream(stream).decode(), text);
+            if (font) this.embeddedFonts.set(stream, font);
+          }
+          if (font && supportsText(font.getCharacterSet(), text)) return font;
+        } catch { /* some PDFs embed font data that cannot be re-encoded */ }
+      }
+    }
+    const requested = Object.values(StandardFonts).find(font => font === family);
+    if (requested) {
+      const font = await this.standardFont(requested);
+      if (supportsText(font.getCharacterSet(), text)) return font;
+    }
+    const defaultFont = await this.standardFont(StandardFonts.Helvetica);
+    if (supportsText(defaultFont.getCharacterSet(), text)) return defaultFont;
     const candidates = process.platform === 'win32'
       ? ['C:/Windows/Fonts/YuGothR.ttc', 'C:/Windows/Fonts/meiryo.ttc', 'C:/Windows/Fonts/msgothic.ttc']
       : process.platform === 'darwin'
         ? ['/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc', '/System/Library/Fonts/Hiragino Sans GB.ttc']
         : ['/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'];
     for (const path of candidates) {
-      try { this.regularFont = await doc.embedFont(await fs.readFile(path), { subset: true }); return this.regularFont; } catch { /* next */ }
+      try {
+        let font = this.localFonts.get(path);
+        if (!font) {
+          font = await this.tryEmbedFont(await fs.readFile(path), text);
+          if (font) this.localFonts.set(path, font);
+        }
+        if (font && supportsText(font.getCharacterSet(), text)) return font;
+      } catch { /* try the next installed font */ }
     }
     throw new Error('No embeddable font supporting this text was found. Install Noto Sans CJK or choose an ASCII-only value.');
   }

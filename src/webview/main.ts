@@ -1,12 +1,13 @@
 import * as pdfjs from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import type { PdfObject, PdfObjectType, PdfOperation } from '../domain/models';
+import { moveSegmentEndpoint, resizeFromCorner, type ResizeCorner, type SegmentEndpoint } from '../domain/geometry';
 import type { EditorConfig, HostMessage, WebviewMessage } from '../shared/protocol';
 
 declare function acquireVsCodeApi<T = unknown>(): { postMessage(message: WebviewMessage): void; getState(): T | undefined; setState(state: T): void };
 type SelectionTool = 'select-shape' | 'select-text';
 type Tool = SelectionTool | PdfObjectType;
-const vscode = acquireVsCodeApi<{ zoom: number; page: number; tool: Tool | 'select' }>();
+const vscode = acquireVsCodeApi<{ zoom: number; page: number; tool: Tool | 'select'; showSelectionMode?: boolean }>();
 
 function isSelectionTool(tool: string): tool is SelectionTool {
   return tool === 'select-shape' || tool === 'select-text';
@@ -16,9 +17,28 @@ function selectionToolFor(type: PdfObjectType): SelectionTool {
   return type === 'text' ? 'select-text' : 'select-shape';
 }
 
+function isSegment(object: PdfObject): boolean {
+  return object.type === 'line' || object.type === 'arrow';
+}
+
+function hasCornerHandles(object: PdfObject): boolean {
+  return object.type === 'rectangle' || object.type === 'ellipse';
+}
+
+interface RenderedFont {
+  name?: string;
+  loadedName?: string;
+  fallbackName?: string;
+  missingFile?: boolean;
+  bold?: boolean;
+  black?: boolean;
+  italic?: boolean;
+  systemFontInfo?: { css?: string };
+}
+
 const selectionLabels = {
-  en: { shape: 'Select shapes', text: 'Select text' },
-  ja: { shape: '図形選択モード', text: '文字選択モード' },
+  en: { shape: 'Select shapes', text: 'Select text', shapeSummary: 'Select (Shape)', textSummary: 'Select (Text)' },
+  ja: { shape: '図形選択モード', text: '文字選択モード', shapeSummary: '選択（図形）', textSummary: '選択（文字）' },
 };
 
 const labels = {
@@ -41,13 +61,16 @@ class App {
   private zoom = vscode.getState()?.zoom ?? 1;
   private currentPage = vscode.getState()?.page ?? 0;
   private tool: Tool = 'select-shape';
+  private showSelectionMode = vscode.getState()?.showSelectionMode ?? false;
   private rendered = new Set<number>();
   private pendingImage?: string;
   private root = document.querySelector<HTMLDivElement>('#app')!;
   private observer?: IntersectionObserver;
   private pageViews = new WeakMap<HTMLElement, PDFPageProxy>();
-  private inlineText?: { id: string; input: HTMLTextAreaElement; submit: () => void };
+  private inlineText?: { id: string; input: HTMLTextAreaElement };
   private inlineTextMetrics?: CanvasRenderingContext2D;
+  private renderedFonts = new Map<string, RenderedFont>();
+  private draggingSegment?: string;
 
   constructor() {
     const savedTool = vscode.getState()?.tool;
@@ -96,6 +119,7 @@ class App {
     }
     if (original) {
       this.originalPdf = original;
+      this.renderedFonts.clear();
       this.select(undefined);
     }
     this.pdf = pdf;
@@ -116,12 +140,12 @@ class App {
     this.root.innerHTML = `<div class="editor-shell">
       <header class="toolbar" role="toolbar">
         <select id="selection-mode" aria-label="${l.select}">
-          <option value="" disabled>${l.select}</option>
+          <option value="" disabled hidden>${l.select}</option>
           <option value="select-shape">${modes.shape}</option>
           <option value="select-text">${modes.text}</option>
         </select>
         ${this.button('text', 'symbol-text', l.text)}${this.button('image', 'file-media', l.image)}
-        <div class="menu"><button data-menu="shape">▱ ${l.shape}⌄</button><div class="menu-items">${this.menuButton('rectangle', '矩形 / Rectangle')}${this.menuButton('ellipse', '円 / Ellipse')}${this.menuButton('line', '直線 / Line')}${this.menuButton('arrow', '矢印 / Arrow')}</div></div>
+        <div class="menu shape-picker"><button type="button" data-menu="shape" aria-expanded="false" aria-controls="shape-options">▱ ${l.shape}⌄</button><div id="shape-options" class="menu-items" hidden>${this.menuButton('rectangle', '矩形 / Rectangle')}${this.menuButton('ellipse', '円 / Ellipse')}${this.menuButton('line', '直線 / Line')}${this.menuButton('arrow', '矢印 / Arrow')}</div></div>
         <div class="menu"><button data-menu="annotate">✎ ${l.annotate}⌄</button><div class="menu-items">${this.menuButton('highlight', 'Highlight')}${this.menuButton('underline', 'Underline')}${this.menuButton('strikeout', 'Strikeout')}${this.menuButton('comment', 'Comment')}${this.menuButton('freehand', 'Freehand')}</div></div>
         <span class="separator"></span><button data-action="undo" title="Undo (Ctrl+Z)">↶</button><button data-action="redo" title="Redo">↷</button>
         <button data-action="find" title="Find (Ctrl+F)">⌕</button><span class="spacer"></span>
@@ -134,7 +158,7 @@ class App {
       <footer><span id="page-status">Page 1 / ${this.pdf?.numPages ?? 0}</span><span id="zoom-status">${Math.round(this.zoom * 100)}%</span><span class="spacer"></span><button data-action="metadata">${l.metadata}</button><span id="save-status">${l.saved}</span></footer>
       <div id="toast" class="toast hidden"></div></div>`;
     this.installStyles(); this.bind();
-    this.setTool(this.tool);
+    this.setTool(this.tool, this.showSelectionMode);
     (this.root.querySelector('#zoom') as HTMLSelectElement).value = String(this.zoom);
     if (!this.config?.showThumbnails) this.root.querySelector('.thumbnails')?.classList.add('hidden');
   }
@@ -143,11 +167,40 @@ class App {
   private menuButton(tool: Tool, text: string): string { return `<button data-tool="${tool}">${text}</button>`; }
 
   private bind(): void {
+    const shapePicker = this.root.querySelector<HTMLElement>('.shape-picker')!;
+    const shapeToggle = shapePicker.querySelector<HTMLButtonElement>('[data-menu="shape"]')!;
+    const shapeOptions = shapePicker.querySelector<HTMLElement>('#shape-options')!;
+    const setShapePickerOpen = (open: boolean) => {
+      shapeOptions.hidden = !open;
+      shapeToggle.setAttribute('aria-expanded', String(open));
+    };
+    shapeToggle.onclick = () => setShapePickerOpen(shapeOptions.hidden);
+    shapePicker.onkeydown = event => {
+      if (event.key !== 'Escape' || shapeOptions.hidden) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setShapePickerOpen(false);
+      shapeToggle.focus();
+    };
+    shapePicker.addEventListener('focusout', event => {
+      if (!shapePicker.contains(event.relatedTarget as Node | null)) setShapePickerOpen(false);
+    });
+    this.root.onclick = event => {
+      if (!shapePicker.contains(event.target as Node)) setShapePickerOpen(false);
+    };
     const selectionMode = this.root.querySelector<HTMLSelectElement>('#selection-mode')!;
     selectionMode.onchange = () => {
       if (isSelectionTool(selectionMode.value)) this.setTool(selectionMode.value);
     };
-    this.root.querySelectorAll<HTMLElement>('[data-tool]').forEach(element => element.onclick = () => this.setTool(element.dataset.tool as Tool));
+    this.root.querySelectorAll<HTMLElement>('[data-tool]').forEach(element => {
+      element.onclick = () => {
+        if (shapeOptions.contains(element)) {
+          shapeToggle.focus();
+          setShapePickerOpen(false);
+        }
+        this.setTool(element.dataset.tool as Tool);
+      };
+    });
     this.root.querySelectorAll<HTMLElement>('[data-action]').forEach(element => element.onclick = () => this.action(element.dataset.action!));
     this.root.querySelector<HTMLSelectElement>('#zoom')!.onchange = event => {
       const value = (event.target as HTMLSelectElement).value;
@@ -237,11 +290,22 @@ class App {
 
   private async renderTextLayer(page: PDFPageProxy, index: number, sourceKey: string, displayPage: PDFPageProxy): Promise<void> {
     const layer = this.pageElement(index)?.querySelector<HTMLDivElement>('.text-layer'); if (!layer) return; layer.innerHTML = '';
+    await page.getOperatorList();
     const content = await page.getTextContent();
     for (const raw of content.items) {
       if (!('str' in raw) || !raw.str.trim()) continue;
-      const item = raw as any; const height = Math.max(1, Math.hypot(item.transform[2], item.transform[3]));
-      const object: PdfObject = { id: `text-${sourceKey}-${item.transform[4]}-${item.transform[5]}-${item.str.slice(0, 12)}`, pageIndex: index, type: 'text', x: item.transform[4], y: item.transform[5], width: Math.max(item.width, 1), height, rotation: Math.atan2(item.transform[1], item.transform[0]) * 180 / Math.PI, opacity: 1, editable: true, source: 'existing', text: item.str, fontSize: height, fontFamily: item.fontName, color: '#000000' };
+      const item = raw;
+      const [a, b, c, d, x, y] = item.transform as [number, number, number, number, number, number];
+      const height = Math.max(1, Math.hypot(c, d));
+      const font = page.commonObjs.has(item.fontName) ? page.commonObjs.get(item.fontName) as RenderedFont : undefined;
+      const fontFamily = font?.name ?? content.styles[item.fontName]?.fontFamily;
+      if (font && fontFamily) this.renderedFonts.set(fontFamily, font);
+      const object: PdfObject = {
+        id: `text-${sourceKey}-${x}-${y}-${item.str.slice(0, 12)}`,
+        pageIndex: index, type: 'text', x, y, width: Math.max(item.width, 1), height,
+        rotation: Math.atan2(b, a) * 180 / Math.PI, opacity: 1, editable: true,
+        source: 'existing', text: item.str, fontSize: height, fontFamily, color: '#000000',
+      };
       if (this.objects.has(object.id) || this.removedIds.has(object.id)) continue;
       const span = document.createElement('span'); span.textContent = item.str; span.className = 'pdf-text'; span.title = this.locale === 'ja' ? 'ダブルクリックで編集' : 'Double-click to edit';
       span.dataset.object = JSON.stringify(object);
@@ -363,6 +427,10 @@ class App {
     const page = this.pageViews.get(wrapper!);
     if (!page) return;
     [...this.objects.values()].filter(object => object.pageIndex === index).sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0)).forEach(object => {
+      if (isSegment(object)) {
+        layer.append(this.renderSegmentControls(page, object));
+        return;
+      }
       const element = document.createElement('div'); element.className = `pdf-object object-${object.type}${object.id === this.selected ? ' selected' : ''}`; element.dataset.id = object.id;
       this.positionOnPage(element, object, page);
       element.style.setProperty('height', element.style.height, 'important');
@@ -381,8 +449,70 @@ class App {
         text.ondblclick = event => this.startInlineText(object, event);
         element.append(text);
       }
+      if (hasCornerHandles(object) && object.editable && this.selected === object.id) {
+        this.appendResizeHandles(element, page, object);
+      }
       layer.append(element);
     });
+  }
+
+  private appendResizeHandles(element: HTMLElement, page: PDFPageProxy, object: PdfObject): void {
+    const viewport = page.getViewport({ scale: this.zoom });
+    const [x1, y1, x2, y2] = viewport.convertToViewportRectangle([
+      object.x, object.y, object.x + object.width, object.y + object.height,
+    ]) as [number, number, number, number];
+    for (const [vertical, horizontal] of [['top', 'left'], ['top', 'right'], ['bottom', 'left'], ['bottom', 'right']] as const) {
+      const screenX = horizontal === 'left' ? Math.min(x1, x2) : Math.max(x1, x2);
+      const screenY = vertical === 'top' ? Math.min(y1, y2) : Math.max(y1, y2);
+      const [pdfX, pdfY] = viewport.convertToPdfPoint(screenX, screenY) as [number, number];
+      const corner = { minX: pdfX < object.x + object.width / 2, minY: pdfY < object.y + object.height / 2 };
+      const handle = document.createElement('div');
+      handle.className = 'shape-resize-handle';
+      handle.style.left = horizontal === 'left' ? '0%' : '100%';
+      handle.style.top = vertical === 'top' ? '0%' : '100%';
+      handle.style.cursor = (vertical === 'top') === (horizontal === 'left') ? 'nwse-resize' : 'nesw-resize';
+      handle.onpointerdown = event => this.objectPointerDown(event, object, corner);
+      element.append(handle);
+    }
+  }
+
+  private renderSegmentControls(page: PDFPageProxy, object: PdfObject): HTMLElement {
+    const viewport = page.getViewport({ scale: this.zoom });
+    const [x1, y1] = viewport.convertToViewportPoint(object.x, object.y) as [number, number];
+    const [x2, y2] = viewport.convertToViewportPoint(object.x + object.width, object.y + object.height) as [number, number];
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const controls = document.createElement('div');
+    controls.className = 'segment-controls';
+    if (this.draggingSegment === object.id) controls.classList.add('dragging-segment');
+    if (object.type === 'arrow') controls.classList.add('arrow-segment');
+    controls.onclick = event => event.stopPropagation();
+
+    const body = document.createElement('div');
+    body.className = 'segment-body';
+    body.style.left = `${x1}px`;
+    body.style.top = `${y1}px`;
+    body.style.width = `${Math.max(1, Math.hypot(dx, dy))}px`;
+    body.style.transform = `translateY(-50%) rotate(${Math.atan2(dy, dx)}rad)`;
+    body.title = this.locale === 'ja' ? 'ドラッグして線全体を移動' : 'Drag to move the entire line';
+    body.onpointerdown = event => this.objectPointerDown(event, object);
+    body.onclick = () => this.select(object.id);
+    controls.append(body);
+
+    if (this.selected === object.id) {
+      for (const endpoint of ['start', 'end'] as const) {
+        const handle = document.createElement('div');
+        handle.className = 'segment-handle';
+        handle.style.left = `${endpoint === 'start' ? x1 : x2}px`;
+        handle.style.top = `${endpoint === 'start' ? y1 : y2}px`;
+        handle.title = endpoint === 'start'
+          ? (this.locale === 'ja' ? '始点をドラッグ' : 'Drag start point')
+          : (this.locale === 'ja' ? '終点をドラッグ' : 'Drag end point');
+        handle.onpointerdown = event => this.objectPointerDown(event, object, endpoint);
+        controls.append(handle);
+      }
+    }
+    return controls;
   }
 
   private position(element: HTMLElement, object: PdfObject, pageHeight: number): void {
@@ -399,7 +529,7 @@ class App {
   }
 
   private pageClick(event: MouseEvent, page: PDFPageProxy, index: number): void {
-    if ((event.target as HTMLElement).closest('.pdf-object,.pdf-text,.pdf-form')) return;
+    if ((event.target as HTMLElement).closest('.pdf-object,.pdf-text,.pdf-form,.segment-controls')) return;
     if (isSelectionTool(this.tool)) { this.select(undefined); return; }
     const rect = this.pageElement(index)!.getBoundingClientRect();
     const [x, y] = page.getViewport({ scale: this.zoom }).convertToPdfPoint(event.clientX - rect.left, event.clientY - rect.top) as [number, number];
@@ -409,7 +539,7 @@ class App {
       vscode.postMessage({ type: 'inputObjectText', objectType: this.tool, pageIndex: index, x, y: y - dimensions.height });
       return;
     }
-    this.addObject({ pageIndex: index, type: this.tool, x, y: y - dimensions.height, ...dimensions, fillColor: this.tool === 'highlight' ? '#fff000' : '#ffffff', strokeColor: '#e44747' });
+    this.addObject({ pageIndex: index, type: this.tool, x, y: y - dimensions.height, ...dimensions, strokeColor: '#e44747' });
   }
 
   private addObject(partial: Partial<PdfObject> & Pick<PdfObject, 'type' | 'x' | 'y' | 'width' | 'height'>): void {
@@ -458,23 +588,11 @@ class App {
     input.rows = 1;
     input.wrap = 'off';
     let composing = false;
-    let submitted = text;
-    const submit = () => {
-      if (submitted === input.value) return;
-      submitted = input.value;
-      this.updateSelected('text', submitted, true);
-      const property = this.root.querySelector<HTMLInputElement>('#property-content [data-property="text"]');
-      if (property) property.value = submitted;
-    };
-    this.inlineText = { id: object.id, input, submit };
-    input.oninput = event => {
-      if (!composing && !(event as InputEvent).isComposing) submit();
-      this.positionInlineText();
-    };
+    this.inlineText = { id: object.id, input };
+    input.oninput = () => this.positionInlineText();
     input.addEventListener('compositionstart', () => { composing = true; });
     input.addEventListener('compositionend', () => {
       composing = false;
-      submit();
       this.positionInlineText();
     });
     input.onblur = () => { if (this.inlineText?.input === input) this.finishInlineText(); };
@@ -486,12 +604,11 @@ class App {
       if (event.key === 'Escape' || (event.key === 'Enter' && !event.shiftKey)) {
         event.preventDefault();
         event.stopPropagation();
-        if (event.key === 'Escape') input.value = text;
-        this.finishInlineText();
+        this.finishInlineText(event.key === 'Enter');
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
         event.stopPropagation();
-        submit();
+        this.finishInlineText();
         vscode.postMessage({ type: 'save' });
       }
     };
@@ -501,11 +618,15 @@ class App {
     input.setSelectionRange(offset, offset);
   }
 
-  private finishInlineText(): void {
+  private finishInlineText(commit = true): void {
     const editor = this.inlineText;
     if (!editor) return;
     this.inlineText = undefined;
-    editor.submit();
+    if (commit && this.selected === editor.id) {
+      this.updateSelected('text', editor.input.value);
+      const property = this.root.querySelector<HTMLInputElement>('#property-content [data-property="text"]');
+      if (property) property.value = editor.input.value;
+    }
     editor.input.remove();
   }
 
@@ -529,15 +650,20 @@ class App {
     input.style.top = `${pageTop + pageBounds.top - bounds.top + workspace.scrollTop}px`;
     const fontSize = (object.fontSize ?? 14) * this.zoom;
     input.style.fontSize = `${fontSize}px`;
-    input.style.fontFamily = object.fontFamily?.startsWith('Courier') ? 'monospace'
-      : object.fontFamily?.startsWith('Times') ? 'serif' : 'Arial, sans-serif';
+    const font = object.fontFamily ? this.renderedFonts.get(object.fontFamily) : undefined;
+    const family = object.fontFamily?.replace(/^[A-Z]{6}\+/, '') ?? 'Helvetica';
+    const fallback = font?.fallbackName ?? (family.startsWith('Courier') ? 'monospace' : family.startsWith('Times') ? 'serif' : 'sans-serif');
+    const embeddedFamily = font?.loadedName && !font.missingFile ? `${JSON.stringify(font.loadedName)}, ` : '';
+    input.style.fontFamily = font?.systemFontInfo?.css ?? `${embeddedFamily}${JSON.stringify(family)}, ${fallback}`;
+    input.style.fontWeight = font?.black ? '900' : font?.bold || /bold/i.test(family) ? 'bold' : 'normal';
+    input.style.fontStyle = font?.italic || /italic|oblique/i.test(family) ? 'italic' : 'normal';
     input.style.color = object.color ?? '#111';
     const lines = input.value.split('\n');
     this.inlineTextMetrics ??= document.createElement('canvas').getContext('2d') ?? undefined;
     const metrics = this.inlineTextMetrics;
     let textWidth = 0;
     if (metrics) {
-      metrics.font = `${fontSize}px ${input.style.fontFamily}`;
+      metrics.font = `${input.style.fontStyle} ${input.style.fontWeight} ${fontSize}px ${input.style.fontFamily}`;
       for (const line of lines) textWidth = Math.max(textWidth, metrics.measureText(line).width);
     }
     const availableWidth = Math.max(4, pageBounds.width - pageLeft);
@@ -574,9 +700,9 @@ class App {
     panel.querySelectorAll<HTMLButtonElement>('[data-prop-action]').forEach(button => button.onclick = () => this.propertyAction(button.dataset.propAction!));
   }
 
-  private updateSelected(key: keyof PdfObject, value: unknown, force = false): void {
+  private updateSelected(key: keyof PdfObject, value: unknown): void {
     const object = this.selectedObject;
-    if (!object?.editable || (!force && object[key] === value)) return;
+    if (!object?.editable || object[key] === value) return;
     const originalBounds = object.originalBounds ?? (object.source === 'existing'
       ? { x: object.x, y: object.y, width: object.width, height: object.height } : undefined);
     const updated = { ...object, originalBounds, [key]: value };
@@ -592,7 +718,7 @@ class App {
     else this.updateSelected('zIndex', (object.zIndex ?? 0) + (action === 'front' ? 1 : -1));
   }
 
-  private objectPointerDown(event: PointerEvent, object: PdfObject): void {
+  private objectPointerDown(event: PointerEvent, object: PdfObject, handle?: SegmentEndpoint | ResizeCorner): void {
     if (event.button !== 0 || this.tool !== selectionToolFor(object.type)) return;
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const wrapper = this.pageElement(object.pageIndex);
@@ -600,10 +726,17 @@ class App {
     if (!page) return;
     event.preventDefault();
     event.stopPropagation();
-    if (object.type !== 'text') this.select(object.id);
+    if (object.type !== 'text' && !isSegment(object) && !hasCornerHandles(object)) this.select(object.id);
     const viewport = page.getViewport({ scale: this.zoom });
     const [startX, startY] = viewport.convertToPdfPoint(event.clientX, event.clientY) as [number, number];
-    const resizing = event.clientX > rect.right - 12 && event.clientY > rect.bottom - 12;
+    const endpoint = typeof handle === 'string' ? handle : undefined;
+    const explicitCorner = typeof handle === 'object' ? handle : undefined;
+    const corner = explicitCorner ?? (!isSegment(object) && !hasCornerHandles(object) &&
+      event.clientX > rect.right - 12 && event.clientY > rect.bottom - 12 ? { minX: false, minY: true } : undefined);
+    if (explicitCorner) {
+      this.root.style.setProperty('--shape-resize-cursor', (event.currentTarget as HTMLElement).style.cursor);
+      this.root.classList.add('resizing-shape');
+    }
     let updated: PdfObject | undefined;
     const move = (next: PointerEvent) => {
       if (next.pointerId !== event.pointerId) return;
@@ -612,9 +745,16 @@ class App {
       const dy = y - startY;
       if (!updated && Math.hypot(dx, dy) < 1) return;
       if (this.selected !== object.id) this.select(object.id);
-      updated = resizing
-        ? { ...object, width: Math.max(4, object.width + dx), height: Math.max(4, object.height - dy), y: object.y + dy }
-        : { ...object, x: object.x + dx, y: object.y + dy };
+      if (endpoint) {
+        const segment = moveSegmentEndpoint(object, endpoint, { x: dx, y: dy });
+        if (segment === object) return;
+        updated = { ...object, ...segment };
+      } else if (corner) {
+        updated = { ...object, ...resizeFromCorner(object, corner, { x: dx, y: dy }) };
+      } else {
+        updated = { ...object, x: object.x + dx, y: object.y + dy };
+      }
+      if (isSegment(object)) this.draggingSegment = object.id;
       this.objects.set(object.id, updated);
       this.renderOverlay(object.pageIndex);
     };
@@ -623,11 +763,21 @@ class App {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
+      this.root.classList.remove('resizing-shape');
+      this.draggingSegment = undefined;
       if (next.type === 'pointercancel') {
         this.objects.set(object.id, object);
         this.renderOverlay(object.pageIndex);
       } else if (updated) {
-        this.commit({ kind: 'updateObject', id: object.id, pageIndex: object.pageIndex, patch: updated }, resizing ? 'Resize object' : 'Move object');
+        if (isSegment(object) || hasCornerHandles(object)) {
+          // The drag rebuilds the handles, so the browser may dispatch the trailing click
+          // to the page instead of the original handle.
+          const suppressClick = (click: MouseEvent) => click.stopImmediatePropagation();
+          window.addEventListener('click', suppressClick, { capture: true, once: true });
+          setTimeout(() => window.removeEventListener('click', suppressClick, true), 0);
+        }
+        const label = endpoint ? 'Move line endpoint' : corner ? 'Resize object' : 'Move object';
+        this.commit({ kind: 'updateObject', id: object.id, pageIndex: object.pageIndex, patch: updated }, label);
         this.renderProperties();
       }
     };
@@ -683,22 +833,32 @@ class App {
     this.toast(`${operations.length} replacement(s)`);
   }
 
-  private setTool(tool: Tool): void {
+  private setTool(tool: Tool, showSelectionMode = true): void {
     if (tool !== this.tool) this.select(undefined);
     this.tool = tool;
+    this.showSelectionMode = showSelectionMode && isSelectionTool(tool);
     this.root.dataset.selectionMode = isSelectionTool(tool) ? tool : '';
-    this.root.querySelector<HTMLSelectElement>('#selection-mode')!.value = this.root.dataset.selectionMode;
+    const dropdown = this.root.querySelector<HTMLSelectElement>('#selection-mode')!;
+    const modes = selectionLabels[this.locale];
+    const summary = this.showSelectionMode
+      ? (tool === 'select-text' ? modes.textSummary : modes.shapeSummary)
+      : labels[this.locale].select;
+    dropdown.options[0]!.textContent = summary;
+    dropdown.value = '';
     this.root.querySelectorAll<HTMLElement>('[data-tool]').forEach(element => {
       element.classList.toggle('active', element.dataset.tool === tool);
     });
-    vscode.setState({ zoom: this.zoom, page: this.currentPage, tool });
+    this.storeViewState();
   }
-  private setZoom(value: number): void { this.zoom = Math.max(0.25, Math.min(5, value)); this.root.querySelector('#zoom-status')!.textContent = `${Math.round(this.zoom * 100)}%`; vscode.setState({ zoom: this.zoom, page: this.currentPage, tool: this.tool }); void this.buildPages(); }
+  private storeViewState(): void {
+    vscode.setState({ zoom: this.zoom, page: this.currentPage, tool: this.tool, showSelectionMode: this.showSelectionMode });
+  }
+  private setZoom(value: number): void { this.zoom = Math.max(0.25, Math.min(5, value)); this.root.querySelector('#zoom-status')!.textContent = `${Math.round(this.zoom * 100)}%`; this.storeViewState(); void this.buildPages(); }
   private fitWidth(): void { const workspace = this.root.querySelector<HTMLElement>('#workspace'); const page = this.pageElement(this.currentPage); if (workspace && page) this.setZoom(this.zoom * (workspace.clientWidth - 48) / page.clientWidth); }
   private fitPage(): void { const workspace = this.root.querySelector<HTMLElement>('#workspace'); const page = this.pageElement(this.currentPage); if (workspace && page) this.setZoom(this.zoom * Math.min((workspace.clientWidth - 48) / page.clientWidth, (workspace.clientHeight - 48) / page.clientHeight)); }
   private goToPage(index: number): void { this.currentPage = index; this.pageElement(index)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); this.updatePageStatus(); }
   private trackPage(): void { const workspace = this.root.querySelector<HTMLElement>('#workspace')!; let nearest = this.currentPage, distance = Infinity; this.root.querySelectorAll<HTMLElement>('.page-wrapper').forEach(page => { const d = Math.abs(page.offsetTop - workspace.scrollTop - 16); if (d < distance) { distance = d; nearest = Number(page.dataset.page); } }); if (nearest !== this.currentPage) { this.currentPage = nearest; this.updatePageStatus(); } }
-  private updatePageStatus(): void { this.root.querySelector('#page-status')!.textContent = `Page ${this.currentPage + 1} / ${this.pdf?.numPages ?? 0}`; this.root.querySelectorAll('.thumbnail').forEach(element => element.classList.toggle('active', Number((element as HTMLElement).dataset.page) === this.currentPage)); vscode.setState({ zoom: this.zoom, page: this.currentPage, tool: this.tool }); }
+  private updatePageStatus(): void { this.root.querySelector('#page-status')!.textContent = `Page ${this.currentPage + 1} / ${this.pdf?.numPages ?? 0}`; this.root.querySelectorAll('.thumbnail').forEach(element => element.classList.toggle('active', Number((element as HTMLElement).dataset.page) === this.currentPage)); this.storeViewState(); }
   private pageElement(index: number): HTMLElement | null { return this.root.querySelector(`.page-wrapper[data-page="${index}"]`); }
   private setModified(value: boolean): void { const status = this.root.querySelector('#save-status'); if (status) status.textContent = value ? labels[this.locale].modified : labels[this.locale].saved; }
 
@@ -719,8 +879,59 @@ class App {
       .object-layer { pointer-events: none; }
       .object-layer .pdf-object { border: 0; }
       .object-layer .pdf-object:not(.selected):hover { outline: 1px dashed var(--vscode-focusBorder); }
+      .pdf-object.selected:is(.object-rectangle, .object-ellipse) { overflow: visible; }
+      .pdf-object.selected:is(.object-rectangle, .object-ellipse)::after { content: none; }
+      .shape-resize-handle {
+        position: absolute;
+        width: 10px;
+        height: 10px;
+        transform: translate(-50%, -50%);
+        border: 2px solid var(--vscode-focusBorder, #007acc);
+        background: var(--vscode-editor-background, white);
+        touch-action: none;
+      }
+      .resizing-shape, .resizing-shape * { cursor: var(--shape-resize-cursor) !important; }
       .object-layer :is(.object-line, .object-arrow, .object-underline, .object-strikeout) { background: transparent !important; }
       #selection-mode { height: 30px; }
+      .shape-picker > .menu-items[hidden] { display: none; }
+      .shape-picker > .menu-items:not([hidden]) { display: grid; }
+      .segment-controls { position: absolute; inset: 0; pointer-events: none; }
+      .segment-body, .segment-handle { position: absolute; }
+      .segment-body {
+        transform-origin: left center;
+        height: 14px;
+        cursor: move;
+      }
+      .segment-handle {
+        z-index: 1;
+        width: 12px;
+        height: 12px;
+        transform: translate(-50%, -50%);
+        border: 2px solid var(--vscode-focusBorder, #007acc);
+        border-radius: 50%;
+        background: var(--vscode-editor-background, white);
+        cursor: grab;
+      }
+      .dragging-segment .segment-handle { cursor: grabbing; }
+      [data-selection-mode="select-shape"] .segment-body,
+      [data-selection-mode="select-shape"] .segment-handle { pointer-events: auto; touch-action: none; }
+      .dragging-segment .segment-body::before {
+        content: '';
+        position: absolute;
+        inset: 50% 0 auto;
+        border-top: 2px dashed var(--vscode-focusBorder, #007acc);
+      }
+      .dragging-segment.arrow-segment .segment-body::after {
+        content: '';
+        position: absolute;
+        right: 0;
+        top: calc(50% - 4px);
+        width: 8px;
+        height: 8px;
+        border-top: 2px solid var(--vscode-focusBorder, #007acc);
+        border-right: 2px solid var(--vscode-focusBorder, #007acc);
+        transform: rotate(45deg);
+      }
       .inline-pdf-text {
         position: absolute;
         z-index: 2;

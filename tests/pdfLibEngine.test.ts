@@ -1,9 +1,38 @@
 import { describe, expect, it } from 'vitest';
-import { PDFArray, PDFDocument, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import fontkit from '@pdf-lib/fontkit';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, StandardFonts, decodePDFRawStream } from 'pdf-lib';
 import type { PdfObject } from '../src/domain/models';
 import { PdfLibEngine } from '../src/infrastructure/pdf/pdfLibEngine';
 
+const fixtureFont = ['C:/Windows/Fonts/arial.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf']
+  .find(path => existsSync(path));
+
 describe('PdfLibEngine', () => {
+  it('writes inserted rectangles and ellipses as stroke-only paths when a fill is absent', async () => {
+    const input = await PDFDocument.create();
+    input.addPage();
+    const engine = new PdfLibEngine();
+    await engine.open(await input.save());
+    for (const type of ['rectangle', 'ellipse'] as const) {
+      await engine.apply({
+        kind: 'addObject',
+        object: {
+          id: type, type, pageIndex: 0, x: 20, y: 20, width: 40, height: 30,
+          rotation: 0, opacity: 1, editable: true, source: 'added', strokeColor: '#e44747',
+        },
+      });
+    }
+    const output = await PDFDocument.load(await engine.save());
+    const contents = output.getPage(0).node.Contents() as PDFArray;
+    const stream = contents.lookup(contents.size() - 1, PDFRawStream);
+    const operators = Buffer.from(decodePDFRawStream(stream).decode()).toString().split(/\r?\n/);
+    expect(operators.filter(line => line === 'S')).toHaveLength(2);
+    expect(operators).not.toContain('B');
+    expect(operators).not.toContain('f');
+  });
+
   it('adds content, metadata, and pages to a valid PDF', async () => {
     const input = await PDFDocument.create(); input.addPage([300, 400]);
     const engine = new PdfLibEngine(); await engine.open(await input.save());
@@ -45,5 +74,58 @@ describe('PdfLibEngine', () => {
     const operators = Buffer.from(decodePDFRawStream(redraw).decode()).toString();
     expect(operators).toContain('1 0 0 1 9 19 cm');
     expect(operators).toContain('1 0 0 1 120 130 cm');
+  });
+
+  it('keeps the original Times bold face when adding characters from its encoding', async () => {
+    const input = await PDFDocument.create();
+    const font = await input.embedFont(StandardFonts.TimesRomanBold);
+    input.addPage().drawText('Cafe', { font, x: 100, y: 600, size: 16 });
+    const engine = new PdfLibEngine();
+    await engine.open(await input.save());
+    const object: PdfObject = {
+      id: 'original-text', pageIndex: 0, type: 'text', source: 'existing', editable: true,
+      x: 100, y: 600, width: 50, height: 16, opacity: 1, rotation: 0,
+      text: 'Café', fontSize: 16, fontFamily: StandardFonts.TimesRomanBold,
+    };
+    await engine.apply({ kind: 'updateObject', id: object.id, pageIndex: 0, patch: object });
+    const output = await PDFDocument.load(await engine.save());
+    const contents = output.getPage(0).node.Contents() as PDFArray;
+    const operators = Buffer.from(decodePDFRawStream(contents.lookup(contents.size() - 1, PDFRawStream)).decode()).toString();
+    const fontKey = operators.match(/\/(\S+) 16 Tf/)?.[1];
+    expect(fontKey).toBeDefined();
+    const fonts = output.getPage(0).node.Resources()!.lookup(PDFName.of('Font'), PDFDict);
+    const usedFont = fonts.lookup(PDFName.of(fontKey!), PDFDict);
+    expect(usedFont.lookup(PDFName.of('BaseFont'), PDFName).decodeText()).toBe(StandardFonts.TimesRomanBold);
+  });
+
+  it.skipIf(!fixtureFont)('saves an edit when the embedded subset has no italicAngle metadata', async () => {
+    const input = await PDFDocument.create();
+    input.registerFontkit(fontkit);
+    const font = await input.embedFont(await readFile(fixtureFont!), { subset: true });
+    input.addPage().drawText('Original', { font, x: 100, y: 600, size: 16 });
+    const inputBytes = await input.save();
+    const source = await PDFDocument.load(inputBytes);
+    const fonts = source.getPage(0).node.Resources()!.lookup(PDFName.of('Font'), PDFDict);
+    const composite = fonts.lookup(fonts.keys()[0]!, PDFDict);
+    const family = composite.lookup(PDFName.of('BaseFont'), PDFName).decodeText();
+    const face = composite.lookup(PDFName.of('DescendantFonts'), PDFArray).lookup(0, PDFDict);
+    const descriptor = face.lookup(PDFName.of('FontDescriptor'), PDFDict);
+    const stream = source.context.lookup(descriptor.get(PDFName.of('FontFile2')));
+    if (!(stream instanceof PDFRawStream)) throw new Error('Expected a TrueType subset in the fixture PDF');
+    const subset = fontkit.create(decodePDFRawStream(stream).decode());
+    expect(() => subset.italicAngle).toThrow(/italicAngle/);
+
+    const engine = new PdfLibEngine();
+    await engine.open(inputBytes);
+    const object: PdfObject = {
+      id: 'original-text', pageIndex: 0, type: 'text', source: 'existing', editable: true,
+      x: 100, y: 600, width: 100, height: 16, opacity: 1, rotation: 0,
+      text: 'Changed', fontSize: 16, fontFamily: family,
+    };
+    await engine.apply({ kind: 'updateObject', id: object.id, pageIndex: 0, patch: object });
+    const output = await PDFDocument.load(await engine.save());
+    const contents = output.getPage(0).node.Contents() as PDFArray;
+    const operators = Buffer.from(decodePDFRawStream(contents.lookup(contents.size() - 1, PDFRawStream)).decode()).toString();
+    expect(operators).toContain('<4368616E676564> Tj');
   });
 });

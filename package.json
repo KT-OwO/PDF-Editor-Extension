@@ -1,9 +1,9 @@
 {
-  "name": "vscode-pdf-editor",
-  "displayName": "%displayName%",
+  "name": "pdf-editor-direct",
+  "displayName": "PDF Editor Direct",
   "description": "%description%",
   "version": "0.1.0",
-  "publisher": "local-pdf-tools",
+  "publisher": "Nyandol",
   "repository": {
     "type": "git",
     "url": "https://github.com/KT-OwO/PDF-Editor-Extension.git"
@@ -13,7 +13,7 @@
     "url": "https://github.com/KT-OwO/PDF-Editor-Extension/issues"
   },
   "license": "MIT",
-  "icon": "icon/pdf-editer-icon.png",
+  "icon": "icon/pdf-editor-icon.png",
   "engines": {
     "vscode": "^1.95.0"
   },
@@ -41,7 +41,7 @@
     "customEditors": [
       {
         "viewType": "pdfEditor.editor",
-        "displayName": "%displayName%",
+        "displayName": "PDF Editor",
         "selector": [
           {
             "filenamePattern": "*.pdf"

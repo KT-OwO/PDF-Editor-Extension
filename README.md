@@ -1,6 +1,6 @@
 # PDF Editor for Visual Studio Code
 
-[日本語版](README_jp.md)
+English | [日本語版](README_jp.md)
 
 View, edit, and save PDF files directly in the VS Code editor without converting them to another format. The extension works offline and does not send document data to external servers.
 

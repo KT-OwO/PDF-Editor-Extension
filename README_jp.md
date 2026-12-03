@@ -1,5 +1,7 @@
 # PDF Editor for Visual Studio Code
 
+[English](README.md) | 日本語版
+
 PDFを別形式へ変換せず、VS Codeのエディター内で閲覧・編集・保存するオフライン拡張機能です。文書データを外部サーバーへ送信しません。
 
 ## 主な機能

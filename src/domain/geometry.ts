@@ -15,6 +15,16 @@ export function resizeFromCorner(bounds: Point & Size, corner: ResizeCorner, del
   };
 }
 
+export function resizeAnchoredText(bounds: Size, rotation: number, delta: Point): Size {
+  const radians = rotation * Math.PI / 180;
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  return {
+    width: Math.max(4, bounds.width + delta.x * cos + delta.y * sin),
+    height: Math.max(4, bounds.height + delta.x * sin - delta.y * cos),
+  };
+}
+
 export function moveSegmentEndpoint(segment: Segment, endpoint: SegmentEndpoint, delta: Point): Segment {
   const movingStart = endpoint === 'start';
   const width = segment.width + (movingStart ? -delta.x : delta.x);

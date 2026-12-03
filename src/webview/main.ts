@@ -1,7 +1,7 @@
 import * as pdfjs from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import type { PdfObject, PdfObjectType, PdfOperation } from '../domain/models';
-import { moveSegmentEndpoint, resizeFromCorner, type ResizeCorner, type SegmentEndpoint } from '../domain/geometry';
+import { moveSegmentEndpoint, resizeAnchoredText, resizeFromCorner, type ResizeCorner, type SegmentEndpoint } from '../domain/geometry';
 import type { EditorConfig, HostMessage, WebviewMessage } from '../shared/protocol';
 import type { EditorLocale } from '../shared/locale';
 
@@ -44,12 +44,12 @@ interface RenderedFont {
 
 const selectionLabels = {
   en: { shape: 'Select shapes', text: 'Select text', shapeSummary: 'Select (Shape)', textSummary: 'Select (Text)' },
-  ja: { shape: '図形選択モード', text: '文字選択モード', shapeSummary: '選択（図形）', textSummary: '選択（文字）' },
+  ja: { shape: '図形選択', text: '文字選択', shapeSummary: '選択（図形）', textSummary: '選択（文字）' },
 };
 
 const labels = {
-  en: { select: 'Select', text: 'Text', shape: 'Shape', save: 'Save', pages: 'Pages', properties: 'Properties', noSelection: 'Select an object to edit its properties.', saved: 'Saved', modified: 'Modified', search: 'Find text…', addPage: 'Add page', deletePage: 'Delete page', rotate: 'Rotate', duplicate: 'Duplicate', insert: 'Insert PDF', split: 'Extract', metadata: 'Metadata', zoom: 'Zoom', delete: 'Delete', copy: 'Duplicate', front: 'Bring forward', back: 'Send backward' },
-  ja: { select: '選択', text: '文字', shape: '図形', save: '保存', pages: 'ページ', properties: 'プロパティ', noSelection: '編集するオブジェクトを選択してください。', saved: '保存済み', modified: '未保存', search: 'テキストを検索…', addPage: 'ページ追加', deletePage: 'ページ削除', rotate: '回転', duplicate: '複製', insert: 'PDF挿入', split: '抽出', metadata: 'メタデータ', zoom: '倍率', delete: '削除', copy: '複製', front: '前面へ', back: '背面へ' },
+  en: { select: 'Select', text: 'Text', shape: 'Shape', save: 'Save', pages: 'Pages', properties: 'Properties', noSelection: 'Select an object to edit its properties.', saved: 'Saved', modified: 'Modified', search: 'Find text…', addPage: 'Add page', deletePage: 'Delete page', rotate: 'Rotate', duplicate: 'Duplicate', insert: 'Insert PDF', metadata: 'Metadata', zoom: 'Zoom', delete: 'Delete', copy: 'Duplicate', front: 'Bring forward', back: 'Send backward' },
+  ja: { select: '選択', text: '文字', shape: '図形', save: '保存', pages: 'ページ', properties: 'プロパティ', noSelection: '編集するオブジェクトを選択してください。', saved: '保存済み', modified: '未保存', search: 'テキストを検索…', addPage: 'ページ追加', deletePage: 'ページ削除', rotate: '回転', duplicate: '複製', insert: 'PDF挿入', metadata: 'メタデータ', zoom: '倍率', delete: '削除', copy: '複製', front: '前面へ', back: '背面へ' },
 };
 
 class App {
@@ -174,20 +174,22 @@ class App {
     const modes = selectionLabels[this.locale];
     this.root.innerHTML = `<div class="editor-shell">
       <header class="toolbar" role="toolbar">
-        <select id="selection-mode" aria-label="${l.select}">
-          <option value="" disabled hidden>${l.select}</option>
-          <option value="select-shape">${modes.shape}</option>
-          <option value="select-text">${modes.text}</option>
-        </select>
+        <div class="toolbar-dropdown">
+          <select id="selection-mode" aria-label="${l.select}">
+            <option value="" disabled hidden>${l.select}</option>
+            <option value="select-shape">${modes.shape}</option>
+            <option value="select-text">${modes.text}</option>
+          </select>
+        </div>
+        <div class="menu shape-picker toolbar-dropdown"><button type="button" data-menu="shape" aria-expanded="false" aria-controls="shape-options">${l.shape}</button><div id="shape-options" class="menu-items" hidden>${this.menuButton('rectangle')}${this.menuButton('ellipse')}${this.menuButton('line')}${this.menuButton('arrow')}</div></div>
         <button data-tool="text" title="${this.tr('Click the page to place text', 'ページをクリックして文字を配置')}"><span class="codicon codicon-symbol-text"></span>${l.text}</button>
-        <div class="menu shape-picker"><button type="button" data-menu="shape" aria-expanded="false" aria-controls="shape-options">▱ ${l.shape}⌄</button><div id="shape-options" class="menu-items" hidden>${this.menuButton('rectangle')}${this.menuButton('ellipse')}${this.menuButton('line')}${this.menuButton('arrow')}</div></div>
         <span class="separator"></span><button data-action="undo" title="${this.tr('Undo', '元に戻す')}">↶</button><button data-action="redo" title="${this.tr('Redo', 'やり直す')}">↷</button>
         <button data-action="find" title="${this.tr('Find', '検索')}">⌕</button><span class="spacer"></span>
         <button data-action="zoomOut" title="${this.tr('Zoom out', '縮小')}">−</button><select id="zoom" aria-label="${l.zoom}"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option><option value="fit-width">${this.tr('Fit width', '幅に合わせる')}</option><option value="fit-page">${this.tr('Fit page', 'ページ全体を表示')}</option></select><button data-action="zoomIn" title="${this.tr('Zoom in', '拡大')}">＋</button>
         <button class="primary" data-action="save">● ${l.save}</button>
       </header>
       <div class="searchbar hidden"><input id="search" placeholder="${l.search}"><span id="search-count"></span><button data-action="searchPrev" title="${this.tr('Previous match', '前の一致')}">↑</button><button data-action="searchNext" title="${this.tr('Next match', '次の一致')}">↓</button><button data-action="closeSearch" title="${this.tr('Close search', '検索を閉じる')}">×</button></div>
-      <main><aside class="thumbnails"><div class="panel-title">${l.pages}</div><div id="thumbnail-list"></div><div class="page-actions"><button data-action="addPage" title="${l.addPage}">＋</button><button data-action="deletePage" title="${l.deletePage}">−</button><button data-action="rotatePage" title="${l.rotate}">↻</button><button data-action="duplicatePage" title="${l.duplicate}">⧉</button><button data-action="insertPdf" title="${l.insert}">⇥</button><button data-action="split" title="${l.split}">✂</button></div></aside>
+      <main><aside class="thumbnails"><div class="panel-title">${l.pages}</div><div id="thumbnail-list"></div><div class="page-actions"><button data-action="addPage" title="${l.addPage}">＋</button><button data-action="deletePage" title="${l.deletePage}">−</button><button data-action="rotatePage" title="${l.rotate}">↻</button><button data-action="duplicatePage" title="${l.duplicate}">⧉</button><button data-action="insertPdf" title="${l.insert}">⇥</button></div></aside>
       <section id="workspace" class="workspace"><div id="page-stack"></div></section><aside class="properties"><div class="panel-title">${l.properties}</div><div id="property-content"><p class="muted">${l.noSelection}</p></div></aside></main>
       <footer><span id="page-status"></span><span id="zoom-status">${Math.round(this.zoom * 100)}%</span><span class="spacer"></span><button data-action="metadata">${l.metadata}</button><span id="save-status">${l.saved}</span></footer>
       <div id="toast" class="toast hidden"></div></div>`;
@@ -763,7 +765,7 @@ class App {
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const wrapper = this.pageElement(object.pageIndex);
     const page = wrapper && this.pageViews.get(wrapper);
-    if (!page) return;
+    if (!wrapper || !page) return;
     event.preventDefault();
     event.stopPropagation();
     if (object.type !== 'text' && !isSegment(object) && !hasCornerHandles(object)) this.select(object.id);
@@ -771,8 +773,14 @@ class App {
     const [startX, startY] = viewport.convertToPdfPoint(event.clientX, event.clientY) as [number, number];
     const endpoint = typeof handle === 'string' ? handle : undefined;
     const explicitCorner = typeof handle === 'object' ? handle : undefined;
-    const corner = explicitCorner ?? (!isSegment(object) && !hasCornerHandles(object) &&
+    let corner = explicitCorner ?? (!isSegment(object) && !hasCornerHandles(object) &&
       event.clientX > rect.right - 12 && event.clientY > rect.bottom - 12 ? { minX: false, minY: true } : undefined);
+    const resizingText = object.type === 'text' && corner !== undefined;
+    if (resizingText && !object.textTopLeft) {
+      const pageRect = wrapper.getBoundingClientRect();
+      const [right, bottom] = viewport.convertToPdfPoint(rect.right - pageRect.left, rect.bottom - pageRect.top) as [number, number];
+      corner = { minX: right < object.x + object.width / 2, minY: bottom < object.y + object.height / 2 };
+    }
     if (explicitCorner) {
       this.root.style.setProperty('--shape-resize-cursor', (event.currentTarget as HTMLElement).style.cursor);
       this.root.classList.add('resizing-shape');
@@ -789,8 +797,14 @@ class App {
         const segment = moveSegmentEndpoint(object, endpoint, { x: dx, y: dy });
         if (segment === object) return;
         updated = { ...object, ...segment };
+      } else if (resizingText && object.textTopLeft) {
+        updated = { ...object, ...resizeAnchoredText(object, object.rotation, { x: dx, y: dy }) };
       } else if (corner) {
-        updated = { ...object, ...resizeFromCorner(object, corner, { x: dx, y: dy }) };
+        const bounds = resizeFromCorner(object, corner, { x: dx, y: dy });
+        updated = { ...object, ...bounds };
+        if (resizingText && object.textBaselineOffset !== undefined) {
+          updated.textBaselineOffset = object.textBaselineOffset + object.y - bounds.y;
+        }
       } else {
         updated = { ...object, x: object.x + dx, y: object.y + dy };
       }
@@ -809,7 +823,7 @@ class App {
         this.objects.set(object.id, object);
         this.renderOverlay(object.pageIndex);
       } else if (updated) {
-        if (isSegment(object) || hasCornerHandles(object)) {
+        if (isSegment(object) || hasCornerHandles(object) || resizingText) {
           // The drag rebuilds the handles, so the browser may dispatch the trailing click
           // to the page instead of the original handle.
           const suppressClick = (click: MouseEvent) => click.stopImmediatePropagation();
@@ -921,6 +935,16 @@ class App {
       .object-layer { pointer-events: none; }
       .object-layer .pdf-object { border: 0; }
       .object-layer .pdf-object:not(.selected):hover { outline: 1px dashed var(--vscode-focusBorder); }
+      [data-selection-mode="select-text"] .pdf-object.object-text.selected::after {
+        right: 0;
+        bottom: 0;
+        width: 12px;
+        height: 12px;
+        z-index: 1;
+        cursor: nwse-resize;
+        background: linear-gradient(var(--vscode-focusBorder), var(--vscode-focusBorder))
+          bottom right / 8px 8px no-repeat;
+      }
       .pdf-object.selected:is(.object-rectangle, .object-ellipse) { overflow: visible; outline: none; }
       .pdf-object.selected:is(.object-rectangle, .object-ellipse)::before {
         content: '';
@@ -947,7 +971,32 @@ class App {
         touch-action: none;
       }
       .resizing-shape, .resizing-shape * { cursor: var(--shape-resize-cursor) !important; }
-      #selection-mode { height: 30px; }
+      .toolbar { --main-tool-width: clamp(7.5em, 18%, 9em); }
+      .toolbar > :is(.toolbar-dropdown, [data-tool="text"]) {
+        flex: 0 0 var(--main-tool-width);
+        min-inline-size: 0;
+      }
+      .toolbar-dropdown { position: relative; }
+      .toolbar-dropdown > :is(#selection-mode, [data-menu="shape"]) {
+        display: block;
+        inline-size: 100%;
+        height: 30px;
+        padding-inline: 19px;
+        text-align: center;
+      }
+      #selection-mode { appearance: none; text-align-last: center; cursor: pointer; }
+      .toolbar-dropdown::after {
+        content: '';
+        position: absolute;
+        top: calc(50% - 1px);
+        inset-inline-end: 9px;
+        width: 6px;
+        height: 6px;
+        border: solid currentColor;
+        border-width: 0 1px 1px 0;
+        transform: translateY(-50%) rotate(45deg);
+        pointer-events: none;
+      }
       .placing-text .page-wrapper { cursor: text; }
       .placing-text .pdf-form { pointer-events: none; }
       .shape-picker > .menu-items[hidden] { display: none; }

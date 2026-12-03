@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clamp, moveSegmentEndpoint, pdfToScreen, resizeFromCorner, screenToPdf } from '../src/domain/geometry';
+import { clamp, moveSegmentEndpoint, pdfToScreen, resizeAnchoredText, resizeFromCorner, screenToPdf } from '../src/domain/geometry';
 
 describe('coordinate conversion', () => {
   it('round trips between PDF and screen coordinates', () => {
@@ -50,5 +50,22 @@ describe('line and arrow endpoint dragging', () => {
 
   it('keeps the handles distinct when moved to the same point', () => {
     expect(moveSegmentEndpoint(segment, 'end', { x: -40, y: -10 })).toEqual(segment);
+  });
+});
+
+describe('top-left text frame resizing', () => {
+  const frame = { x: 30, y: 140, width: 40, height: 14 };
+
+  it.each([
+    { rotation: 0, x: 12, y: -5 },
+    { rotation: 90, x: 5, y: 12 },
+    { rotation: 180, x: -12, y: 5 },
+    { rotation: 270, x: -5, y: -12 },
+  ])('keeps the anchor fixed when the page is rotated $rotation degrees', ({ rotation, x, y }) => {
+    const resized = { ...frame, ...resizeAnchoredText(frame, rotation, { x, y }) };
+    expect(resized.x).toBe(frame.x);
+    expect(resized.y).toBe(frame.y);
+    expect(resized.width).toBeCloseTo(52);
+    expect(resized.height).toBeCloseTo(19);
   });
 });

@@ -15,7 +15,7 @@ Edits are immutable operations over the original PDF. Saving loads the source, a
 
 ## Existing content
 
-PDF.js identifies text runs and image paint operations for selection. Because pdf-lib does not rewrite arbitrary content-stream operators, changed existing content is flattened into replacement page content at save time. Unchanged streams and resources remain in the PDF. This is visually interoperable but is not secure redaction; sensitive-data removal requires a dedicated content-stream engine.
+PDF.js identifies text runs and supported paths for selection. The editor renders existing images and annotations as PDF content. Because pdf-lib does not rewrite arbitrary content-stream operators, changed existing content is flattened into replacement page content at save time. Unchanged streams and resources remain in the PDF. Sensitive-data removal requires a dedicated content-stream engine.
 
 ## Engine replacement
 

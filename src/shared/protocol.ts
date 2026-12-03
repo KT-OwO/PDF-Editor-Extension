@@ -12,10 +12,9 @@ export type WebviewMessage =
   | { type: 'edit'; label: string; operations: PdfOperation[] }
   | { type: 'save' }
   | { type: 'saveAs' }
-  | { type: 'openFile'; purpose: 'image' | 'insertPdf' | 'replaceImage' }
-  | { type: 'inputObjectText'; objectType: 'text' | 'comment'; pageIndex: number; x: number; y: number }
+  | { type: 'selectPdfToInsert' }
+  | { type: 'inputObjectText'; pageIndex: number; x: number; y: number }
   | { type: 'exportPages'; pages: number[] }
-  | { type: 'exportImage'; dataUrl: string; suggestedName: string }
   | { type: 'metadata'; patch: MetadataPatch }
   | { type: 'hostCommand'; command: 'undo' | 'redo' }
   | { type: 'alert'; level: 'info' | 'warning' | 'error'; message: string };

@@ -6,11 +6,16 @@ import type { EditorConfig, HostMessage, WebviewMessage } from '../shared/protoc
 
 declare function acquireVsCodeApi<T = unknown>(): { postMessage(message: WebviewMessage): void; getState(): T | undefined; setState(state: T): void };
 type SelectionTool = 'select-shape' | 'select-text';
-type Tool = SelectionTool | PdfObjectType;
-const vscode = acquireVsCodeApi<{ zoom: number; page: number; tool: Tool | 'select'; showSelectionMode?: boolean }>();
+type InsertTool = 'text' | 'rectangle' | 'ellipse' | 'line' | 'arrow';
+type Tool = SelectionTool | InsertTool;
+const vscode = acquireVsCodeApi<{ zoom: number; page: number; tool: string; showSelectionMode?: boolean }>();
 
 function isSelectionTool(tool: string): tool is SelectionTool {
   return tool === 'select-shape' || tool === 'select-text';
+}
+
+function isInsertTool(tool: string): tool is InsertTool {
+  return ['text', 'rectangle', 'ellipse', 'line', 'arrow'].includes(tool);
 }
 
 function selectionToolFor(type: PdfObjectType): SelectionTool {
@@ -42,8 +47,8 @@ const selectionLabels = {
 };
 
 const labels = {
-  en: { select: 'Select', text: 'Text', image: 'Image', shape: 'Shape', annotate: 'Annotate', save: 'Save', pages: 'Pages', properties: 'Properties', noSelection: 'Select an object to edit its properties.', saved: 'Saved', modified: 'Modified', search: 'Find text…', addPage: 'Add page', deletePage: 'Delete page', rotate: 'Rotate', duplicate: 'Duplicate', insert: 'Insert PDF', split: 'Extract', metadata: 'Metadata', zoom: 'Zoom', replace: 'Replace image', delete: 'Delete', copy: 'Duplicate', front: 'Bring forward', back: 'Send backward' },
-  ja: { select: '選択', text: '文字', image: '画像', shape: '図形', annotate: '注釈', save: '保存', pages: 'ページ', properties: 'プロパティ', noSelection: '編集するオブジェクトを選択してください。', saved: '保存済み', modified: '未保存', search: 'テキストを検索…', addPage: 'ページ追加', deletePage: 'ページ削除', rotate: '回転', duplicate: '複製', insert: 'PDF挿入', split: '抽出', metadata: 'メタデータ', zoom: '倍率', replace: '画像差替', delete: '削除', copy: '複製', front: '前面へ', back: '背面へ' },
+  en: { select: 'Select', text: 'Text', shape: 'Shape', save: 'Save', pages: 'Pages', properties: 'Properties', noSelection: 'Select an object to edit its properties.', saved: 'Saved', modified: 'Modified', search: 'Find text…', addPage: 'Add page', deletePage: 'Delete page', rotate: 'Rotate', duplicate: 'Duplicate', insert: 'Insert PDF', split: 'Extract', metadata: 'Metadata', zoom: 'Zoom', delete: 'Delete', copy: 'Duplicate', front: 'Bring forward', back: 'Send backward' },
+  ja: { select: '選択', text: '文字', shape: '図形', save: '保存', pages: 'ページ', properties: 'プロパティ', noSelection: '編集するオブジェクトを選択してください。', saved: '保存済み', modified: '未保存', search: 'テキストを検索…', addPage: 'ページ追加', deletePage: 'ページ削除', rotate: '回転', duplicate: '複製', insert: 'PDF挿入', split: '抽出', metadata: 'メタデータ', zoom: '倍率', delete: '削除', copy: '複製', front: '前面へ', back: '背面へ' },
 };
 
 class App {
@@ -63,7 +68,6 @@ class App {
   private tool: Tool = 'select-shape';
   private showSelectionMode = vscode.getState()?.showSelectionMode ?? false;
   private rendered = new Set<number>();
-  private pendingImage?: string;
   private root = document.querySelector<HTMLDivElement>('#app')!;
   private observer?: IntersectionObserver;
   private pageViews = new WeakMap<HTMLElement, PDFPageProxy>();
@@ -74,7 +78,8 @@ class App {
 
   constructor() {
     const savedTool = vscode.getState()?.tool;
-    if (savedTool && savedTool !== 'select') this.tool = savedTool;
+    if (savedTool && (isSelectionTool(savedTool) || isInsertTool(savedTool))) this.tool = savedTool;
+    else this.showSelectionMode = false;
     this.root.innerHTML = `<div class="loading"><span class="spinner"></span>Loading PDF editor…</div>`;
     window.addEventListener('message', event => this.receive(event.data as HostMessage));
     window.addEventListener('keydown', event => this.keydown(event));
@@ -144,9 +149,8 @@ class App {
           <option value="select-shape">${modes.shape}</option>
           <option value="select-text">${modes.text}</option>
         </select>
-        ${this.button('text', 'symbol-text', l.text)}${this.button('image', 'file-media', l.image)}
+        ${this.button('text', 'symbol-text', l.text)}
         <div class="menu shape-picker"><button type="button" data-menu="shape" aria-expanded="false" aria-controls="shape-options">▱ ${l.shape}⌄</button><div id="shape-options" class="menu-items" hidden>${this.menuButton('rectangle', '矩形 / Rectangle')}${this.menuButton('ellipse', '円 / Ellipse')}${this.menuButton('line', '直線 / Line')}${this.menuButton('arrow', '矢印 / Arrow')}</div></div>
-        <div class="menu"><button data-menu="annotate">✎ ${l.annotate}⌄</button><div class="menu-items">${this.menuButton('highlight', 'Highlight')}${this.menuButton('underline', 'Underline')}${this.menuButton('strikeout', 'Strikeout')}${this.menuButton('comment', 'Comment')}${this.menuButton('freehand', 'Freehand')}</div></div>
         <span class="separator"></span><button data-action="undo" title="Undo (Ctrl+Z)">↶</button><button data-action="redo" title="Redo">↷</button>
         <button data-action="find" title="Find (Ctrl+F)">⌕</button><span class="spacer"></span>
         <button data-action="zoomOut">−</button><select id="zoom" aria-label="${l.zoom}"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option><option value="fit-width">Fit width</option><option value="fit-page">Fit page</option></select><button data-action="zoomIn">＋</button>
@@ -366,13 +370,6 @@ class App {
         hit.onclick = event => { event.stopPropagation(); this.selectExisting(object); };
         pathHits.push({ element: hit, area: Math.max(8, width) * Math.max(8, height) });
       }
-      else if (fn === pdfjs.OPS.paintImageXObject && args?.[0]) {
-        const name = String(args[0]); const x = matrix[4]!, y = matrix[5]!, width = Math.max(1, Math.hypot(matrix[0]!, matrix[1]!)), height = Math.max(1, Math.hypot(matrix[2]!, matrix[3]!));
-        const object: PdfObject = { id: `image-${sourceKey}-${position}`, pageIndex: index, type: 'image', x: Math.min(x, x + matrix[2]!), y: Math.min(y, y + matrix[1]!), width, height, rotation: Math.atan2(matrix[1]!, matrix[0]!) * 180 / Math.PI, opacity: 1, editable: true, source: 'existing' };
-        if (this.objects.has(object.id) || this.removedIds.has(object.id)) continue;
-        try { object.dataUrl = await this.imageDataUrl(page, name); } catch { /* replacement is still available */ }
-        const hit = document.createElement('button'); hit.className = 'source-object source-image'; hit.dataset.sourceId = object.id; hit.title = this.locale === 'ja' ? '画像を選択' : 'Select image'; this.positionOnPage(hit, object, displayPage); hit.onclick = event => { event.stopPropagation(); this.selectExisting(object); }; layer.append(hit);
-      }
     }
     pathHits.sort((a, b) => b.area - a.area).forEach(({ element }) => layer.append(element));
   }
@@ -404,17 +401,6 @@ class App {
     return { id: `path-${sourceKey}-${position}`, pageIndex, type: 'rectangle', x: left, y: bottom, width: right - left, height: top - bottom, rotation: 0, opacity: 1, source: 'existing', editable, fillColor: '#ffffff', strokeColor: '#000000', strokeWidth: 1 };
   }
 
-  private imageDataUrl(page: PDFPageProxy, name: string): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const timeout = window.setTimeout(() => reject(new Error('Image extraction timed out.')), 1500);
-      (page as any).objs.get(name, (image: any) => {
-        clearTimeout(timeout);
-        try { const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height; const context = canvas.getContext('2d')!; if (typeof ImageData !== 'undefined' && image instanceof ImageData) context.putImageData(image, 0, 0); else if (image?.data && image?.width) context.putImageData(new ImageData(new Uint8ClampedArray(image.data), image.width, image.height), 0, 0); else context.drawImage(image, 0, 0); resolve(canvas.toDataURL('image/png')); }
-        catch (error) { reject(error); }
-      });
-    });
-  }
-
   private async renderThumbnail(page: PDFPageProxy, index: number): Promise<void> {
     const canvas = this.root.querySelector<HTMLCanvasElement>(`.thumbnail[data-page="${index}"] canvas`); if (!canvas) return;
     const base = page.getViewport({ scale: 1 }); const scale = Math.min(110 / base.width, 140 / base.height); const viewport = page.getViewport({ scale }); canvas.width = viewport.width; canvas.height = viewport.height;
@@ -426,7 +412,7 @@ class App {
     const wrapper = this.pageElement(index); const layer = wrapper?.querySelector<HTMLDivElement>('.object-layer'); if (!layer || !this.pdf) return; layer.innerHTML = '';
     const page = this.pageViews.get(wrapper!);
     if (!page) return;
-    [...this.objects.values()].filter(object => object.pageIndex === index).sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0)).forEach(object => {
+    [...this.objects.values()].filter(object => object.pageIndex === index && isInsertTool(object.type)).sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0)).forEach(object => {
       if (isSegment(object)) {
         layer.append(this.renderSegmentControls(page, object));
         return;
@@ -533,17 +519,15 @@ class App {
     if (isSelectionTool(this.tool)) { this.select(undefined); return; }
     const rect = this.pageElement(index)!.getBoundingClientRect();
     const [x, y] = page.getViewport({ scale: this.zoom }).convertToPdfPoint(event.clientX - rect.left, event.clientY - rect.top) as [number, number];
-    if (this.tool === 'image') { if (!this.pendingImage) { vscode.postMessage({ type: 'openFile', purpose: 'image' }); return; } this.addObject({ pageIndex: index, type: 'image', x, y: y - 120, width: 160, height: 120, dataUrl: this.pendingImage }); this.pendingImage = undefined; return; }
-    const dimensions = this.tool === 'text' ? { width: 180, height: 24 } : this.tool === 'comment' ? { width: 180, height: 40 } : { width: 120, height: 70 };
-    if (this.tool === 'text' || this.tool === 'comment') {
-      vscode.postMessage({ type: 'inputObjectText', objectType: this.tool, pageIndex: index, x, y: y - dimensions.height });
+    if (this.tool === 'text') {
+      vscode.postMessage({ type: 'inputObjectText', pageIndex: index, x, y: y - 24 });
       return;
     }
-    this.addObject({ pageIndex: index, type: this.tool, x, y: y - dimensions.height, ...dimensions, strokeColor: '#e44747' });
+    this.addObject({ pageIndex: index, type: this.tool, x, y: y - 70, width: 120, height: 70, strokeColor: '#000000' });
   }
 
-  private addObject(partial: Partial<PdfObject> & Pick<PdfObject, 'type' | 'x' | 'y' | 'width' | 'height'>): void {
-    const object: PdfObject = { pageIndex: this.currentPage, rotation: 0, opacity: partial.type === 'highlight' ? 0.4 : 1, editable: true, color: '#111111', fontSize: 14, strokeWidth: 1, ...partial, id: crypto.randomUUID(), source: 'added', originalBounds: undefined };
+  private addObject(partial: Partial<PdfObject> & Pick<PdfObject, 'x' | 'y' | 'width' | 'height'> & { type: InsertTool }): void {
+    const object: PdfObject = { pageIndex: this.currentPage, rotation: 0, opacity: 1, editable: true, color: '#111111', fontSize: 14, strokeWidth: 1, ...partial, id: crypto.randomUUID(), source: 'added', originalBounds: undefined };
     this.commit({ kind: 'addObject', object }, `Add ${object.type}`);
     this.setTool(selectionToolFor(object.type));
     this.select(object.id);
@@ -686,9 +670,8 @@ class App {
       return `<label>${label}<input data-property="${name}" type="${type}" value="${safeValue}"></label>`;
     };
     panel.innerHTML = `<div class="type-badge">${object.type}${object.source === 'existing' ? ' · PDF' : ''}</div>
-      ${(object.type === 'text' || object.type === 'comment') ? field('text', 'Text', 'text') + field('fontFamily', 'Font', 'text') + field('fontSize', 'Size') + field('color', 'Color', 'color') + field('characterSpacing', 'Spacing') : ''}
-      ${object.type === 'image' ? `<button data-prop-action="replace">${l.replace}</button><button data-prop-action="extract">Extract</button>` : ''}
-      ${!['text','image','comment'].includes(object.type) ? field('fillColor', 'Fill', 'color', object.fillColor ?? '#ffffff') + field('strokeColor', 'Stroke', 'color', object.strokeColor ?? '#e44747') + field('strokeWidth', 'Line width') : ''}
+      ${object.type === 'text' ? field('text', 'Text', 'text') + field('fontFamily', 'Font', 'text') + field('fontSize', 'Size') + field('color', 'Color', 'color') + field('characterSpacing', 'Spacing') : ''}
+      ${object.type !== 'text' ? field('fillColor', 'Fill', 'color', object.fillColor ?? '#ffffff') + field('strokeColor', 'Stroke', 'color', object.strokeColor ?? '#000000') + field('strokeWidth', 'Line width') : ''}
       ${field('x', 'X')}${field('y', 'Y')}${field('width', 'Width')}${field('height', 'Height')}${field('rotation', 'Rotation')}${field('opacity', 'Opacity', 'number')}
       <div class="property-actions"><button data-prop-action="duplicate">${l.copy}</button><button data-prop-action="front">${l.front}</button><button data-prop-action="back">${l.back}</button><button class="danger" data-prop-action="delete">${l.delete}</button></div>`;
     panel.querySelectorAll<HTMLInputElement>('[data-property]').forEach(input => {
@@ -710,11 +693,9 @@ class App {
   }
 
   private propertyAction(action: string): void {
-    const object = this.selectedObject; if (!object?.editable) return;
+    const object = this.selectedObject; if (!object?.editable || !isInsertTool(object.type)) return;
     if (action === 'delete') { this.select(undefined); this.commit({ kind: 'removeObject', id: object.id, pageIndex: object.pageIndex, object }, 'Delete object'); }
-    else if (action === 'duplicate') { this.addObject({ ...object, id: undefined, source: 'added', x: object.x + 10, y: object.y - 10 } as any); }
-    else if (action === 'replace') vscode.postMessage({ type: 'openFile', purpose: 'replaceImage' });
-    else if (action === 'extract' && object.dataUrl) vscode.postMessage({ type: 'exportImage', dataUrl: object.dataUrl, suggestedName: `page-${object.pageIndex + 1}-image` });
+    else if (action === 'duplicate') { this.addObject({ ...object, type: object.type, x: object.x + 10, y: object.y - 10 }); }
     else this.updateSelected('zIndex', (object.zIndex ?? 0) + (action === 'front' ? 1 : -1));
   }
 
@@ -803,17 +784,15 @@ class App {
     if (action === 'save') vscode.postMessage({ type: 'save' }); else if (action === 'undo' || action === 'redo') vscode.postMessage({ type: 'hostCommand', command: action }); else if (action === 'find') this.toggleSearch(true); else if (action === 'closeSearch') this.toggleSearch(false);
     else if (action === 'zoomIn') this.setZoom(this.zoom + 0.25); else if (action === 'zoomOut') this.setZoom(this.zoom - 0.25); else if (action === 'addPage') this.commit({ kind: 'addPage', index: (this.pdf?.numPages ?? 1) }, 'Add page');
     else if (action === 'deletePage') this.commit({ kind: 'removePage', index: this.currentPage }, 'Delete page'); else if (action === 'rotatePage') this.commit({ kind: 'rotatePage', index: this.currentPage, angle: 90 }, 'Rotate page');
-    else if (action === 'duplicatePage') this.commit({ kind: 'duplicatePage', index: this.currentPage }, 'Duplicate page'); else if (action === 'insertPdf') vscode.postMessage({ type: 'openFile', purpose: 'insertPdf' });
+    else if (action === 'duplicatePage') this.commit({ kind: 'duplicatePage', index: this.currentPage }, 'Duplicate page'); else if (action === 'insertPdf') vscode.postMessage({ type: 'selectPdfToInsert' });
     else if (action === 'split') this.split(); else if (action === 'metadata') this.metadata(); else if (action === 'searchNext' || action === 'searchPrev') this.cycleSearch(action === 'searchNext' ? 1 : -1);
   }
 
   private async command(command: string, payload?: unknown): Promise<void> {
     if (command === 'zoomIn' || command === 'zoomOut' || command === 'find' || command === 'split' || command === 'metadata') await this.action(command);
-    else if (command === 'imageData') { this.pendingImage = String(payload); this.toast(this.locale === 'ja' ? 'ページ上の配置位置をクリックしてください。' : 'Click a location on the page.'); }
-    else if (command === 'replaceImageData' && this.selectedObject?.type === 'image') this.updateSelected('dataUrl', String(payload));
     else if (command === 'addTextObject') {
-      const object = payload as { objectType: 'text' | 'comment'; pageIndex: number; x: number; y: number; text: string };
-      this.addObject({ ...object, type: object.objectType, width: 180, height: object.objectType === 'text' ? 24 : 40 });
+      const object = payload as { pageIndex: number; x: number; y: number; text: string };
+      this.addObject({ ...object, type: 'text', width: 180, height: 24 });
     }
     else if (command === 'insertPdfData') this.commit({ kind: 'insertPdf', index: this.currentPage + 1, data: String(payload) }, 'Insert PDF');
     else if (command === 'replaceAll') this.replaceAll();
@@ -879,19 +858,32 @@ class App {
       .object-layer { pointer-events: none; }
       .object-layer .pdf-object { border: 0; }
       .object-layer .pdf-object:not(.selected):hover { outline: 1px dashed var(--vscode-focusBorder); }
-      .pdf-object.selected:is(.object-rectangle, .object-ellipse) { overflow: visible; }
+      .pdf-object.selected:is(.object-rectangle, .object-ellipse) { overflow: visible; outline: none; }
+      .pdf-object.selected:is(.object-rectangle, .object-ellipse)::before {
+        content: '';
+        position: absolute;
+        inset: -0.5px;
+        pointer-events: none;
+        --horizontal-dashes: repeating-linear-gradient(to right, #000 0 4px, #fff 4px 8px);
+        --vertical-dashes: repeating-linear-gradient(to bottom, #000 0 4px, #fff 4px 8px);
+        background:
+          var(--horizontal-dashes) top / 100% 1px no-repeat,
+          var(--horizontal-dashes) bottom / 100% 1px no-repeat,
+          var(--vertical-dashes) left / 1px 100% no-repeat,
+          var(--vertical-dashes) right / 1px 100% no-repeat;
+      }
       .pdf-object.selected:is(.object-rectangle, .object-ellipse)::after { content: none; }
       .shape-resize-handle {
         position: absolute;
+        z-index: 1;
         width: 10px;
         height: 10px;
         transform: translate(-50%, -50%);
-        border: 2px solid var(--vscode-focusBorder, #007acc);
-        background: var(--vscode-editor-background, white);
+        border: 1px solid #000;
+        background: #fff;
         touch-action: none;
       }
       .resizing-shape, .resizing-shape * { cursor: var(--shape-resize-cursor) !important; }
-      .object-layer :is(.object-line, .object-arrow, .object-underline, .object-strikeout) { background: transparent !important; }
       #selection-mode { height: 30px; }
       .shape-picker > .menu-items[hidden] { display: none; }
       .shape-picker > .menu-items:not([hidden]) { display: grid; }

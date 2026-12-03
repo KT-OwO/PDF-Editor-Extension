@@ -141,16 +141,14 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfEditorD
           await vscode.window[method](String(raw.message).slice(0, 2000)); break;
         }
         case 'metadata': this.appendOperation(document, { kind: 'metadata', patch: raw.patch }, 'Edit metadata'); break;
-        case 'openFile': await this.openAuxiliaryFile(document, panel, raw.purpose); break;
+        case 'selectPdfToInsert': await this.selectPdfToInsert(panel); break;
         case 'inputObjectText': {
-          if (!['text', 'comment'].includes(raw.objectType) || !Number.isInteger(raw.pageIndex) || raw.pageIndex < 0 ||
-              !Number.isFinite(raw.x) || !Number.isFinite(raw.y)) break;
-          const text = await vscode.window.showInputBox({ prompt: raw.objectType === 'text' ? 'PDF text' : 'PDF comment' });
+          if (!Number.isInteger(raw.pageIndex) || raw.pageIndex < 0 || !Number.isFinite(raw.x) || !Number.isFinite(raw.y)) break;
+          const text = await vscode.window.showInputBox({ prompt: 'PDF text' });
           if (text) await panel.webview.postMessage({ type: 'command', command: 'addTextObject', payload: { ...raw, text } });
           break;
         }
         case 'exportPages': await this.exportPages(document, raw.pages); break;
-        case 'exportImage': await this.exportImage(raw.dataUrl, raw.suggestedName); break;
       }
     } catch (error) { const message = error instanceof Error ? error.message : String(error); panel.webview.postMessage({ type: 'error', message }); vscode.window.showErrorMessage(`PDF Editor: ${message}`); }
   }
@@ -161,16 +159,11 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfEditorD
     this.changeEmitter.fire({ document, label, undo: async () => document.replaceOperations(before), redo: async () => document.replaceOperations(after) });
   }
 
-  private async openAuxiliaryFile(document: PdfEditorDocument, panel: vscode.WebviewPanel, purpose: 'image' | 'insertPdf' | 'replaceImage'): Promise<void> {
-    const isPdf = purpose === 'insertPdf';
-    const selection = await vscode.window.showOpenDialog({ canSelectMany: false, filters: isPdf ? { PDF: ['pdf'] } : { Images: ['png', 'jpg', 'jpeg'] } });
+  private async selectPdfToInsert(panel: vscode.WebviewPanel): Promise<void> {
+    const selection = await vscode.window.showOpenDialog({ canSelectMany: false, filters: { PDF: ['pdf'] } });
     if (!selection?.[0]) return;
     const bytes = await vscode.workspace.fs.readFile(selection[0]);
-    if (isPdf) panel.webview.postMessage({ type: 'command', command: 'insertPdfData', payload: Buffer.from(bytes).toString('base64') });
-    else {
-      const extension = selection[0].path.toLowerCase().endsWith('.png') ? 'png' : 'jpeg';
-      panel.webview.postMessage({ type: 'command', command: purpose === 'replaceImage' ? 'replaceImageData' : 'imageData', payload: `data:image/${extension};base64,${Buffer.from(bytes).toString('base64')}` });
-    }
+    await panel.webview.postMessage({ type: 'command', command: 'insertPdfData', payload: Buffer.from(bytes).toString('base64') });
   }
 
   private async exportPages(document: PdfEditorDocument, indices: number[]): Promise<void> {
@@ -181,13 +174,6 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfEditorD
     const copies = await output.copyPages(source, valid); copies.forEach(page => output.addPage(page));
     await vscode.workspace.fs.writeFile(target, await output.save());
   }
-
-  private async exportImage(dataUrl: string, suggestedName: string): Promise<void> {
-    const match = /^data:image\/(png|jpeg);base64,(.+)$/s.exec(dataUrl); if (!match?.[1] || !match[2]) throw new Error('Invalid image data.');
-    const extension = match[1] === 'jpeg' ? 'jpg' : 'png'; const target = await vscode.window.showSaveDialog({ filters: { Images: [extension] }, defaultUri: vscode.Uri.file(`${suggestedName}.${extension}`) }); if (!target) return;
-    await vscode.workspace.fs.writeFile(target, Buffer.from(match[2], 'base64'));
-  }
-
 
   private html(webview: vscode.Webview): string {
     const token = nonce(); const script = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'dist', 'webview.js'));

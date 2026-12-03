@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import fontkit from '@pdf-lib/fontkit';
-import { CustomFontSubsetEmbedder, PDFArray, PDFContext, PDFDict, PDFDocument, PDFName, PDFPage, PDFFont, PDFRawStream, StandardFonts, decodePDFRawStream, degrees, rgb } from 'pdf-lib';
+import { CustomFontSubsetEmbedder, PDFArray, PDFContext, PDFDict, PDFDocument, PDFName, PDFPage, PDFFont, PDFRawStream, StandardFonts, cleanText, decodePDFRawStream, degrees, lineSplit, rgb } from 'pdf-lib';
 import type { MetadataPatch, PdfObject, PdfOperation } from '../../domain/models';
 import type { PdfEngine } from '../../domain/pdfEngine';
 
@@ -89,12 +89,15 @@ export class PdfLibEngine implements PdfEngine {
   async apply(operation: PdfOperation): Promise<void> {
     const doc = this.requireDocument();
     switch (operation.kind) {
-      case 'addObject':
-        this.objects.set(operation.object.id, operation.object);
+      case 'addObject': {
+        const object = operation.object;
+        const fitText = object.type === 'text' && (operation.centerOnPage || operation.fitText);
+        this.objects.set(object.id, fitText ? await this.fitTextBounds(object, operation.centerOnPage) : object);
         break;
+      }
       case 'updateObject': {
         const object = { ...(this.objects.get(operation.id) ?? operation.patch), ...operation.patch, id: operation.id, pageIndex: operation.pageIndex } as PdfObject;
-        this.objects.set(operation.id, object);
+        this.objects.set(operation.id, operation.fitText && object.type === 'text' ? await this.fitTextBounds(object) : object);
         break;
       }
       case 'removeObject': {
@@ -224,6 +227,42 @@ export class PdfLibEngine implements PdfEngine {
 
   private page(object: PdfObject): PDFPage { return this.requireDocument().getPage(object.pageIndex); }
 
+  private async fitTextBounds(object: PdfObject, centerOnPage = false): Promise<PdfObject> {
+    const page = this.page(object);
+    const text = object.text ?? '';
+    const font = await this.getFont(text, object.fontFamily, page);
+    const lines = lineSplit(cleanText(text));
+    let fontSize = Math.max(1, object.fontSize ?? 14);
+    let width = lines.reduce((max, line) => Math.max(max, font.widthOfTextAtSize(line, fontSize)), 0);
+    let x = object.x;
+    let top = object.y + object.height;
+
+    if (centerOnPage) {
+      const media = page.getMediaBox();
+      const crop = page.getCropBox();
+      const left = Math.max(media.x, crop.x);
+      const right = Math.min(media.x + media.width, crop.x + crop.width);
+      const bottom = Math.max(media.y, crop.y);
+      const cropTop = Math.min(media.y + media.height, crop.y + crop.height);
+      const visible = right > left && cropTop > bottom
+        ? { x: left, y: bottom, width: right - left, height: cropTop - bottom }
+        : media;
+      const availableWidth = Math.max(visible.width - 12, visible.width / 2);
+      const scale = Math.min(1, availableWidth / Math.max(1, width));
+      fontSize *= scale;
+      width *= scale;
+      x = visible.x + (visible.width - width) / 2;
+      top = visible.y + (visible.height + font.heightAtSize(fontSize)) / 2;
+    }
+    const ascent = font.heightAtSize(fontSize, { descender: false });
+    const height = font.heightAtSize(fontSize) + Math.max(0, lines.length - 1) * fontSize * 1.2;
+    return {
+      ...object, x, y: object.textTopLeft ? object.y : top - height,
+      width: Math.max(1, width), height, fontSize,
+      textBaselineOffset: object.textTopLeft ? -ascent : height - ascent,
+    };
+  }
+
   private eraseRegion(object: PdfObject): void {
     const page = this.page(object);
     const bounds = object.originalBounds ?? object;
@@ -238,9 +277,14 @@ export class PdfLibEngine implements PdfEngine {
       case 'comment': {
         const font = await this.getFont(object.text, object.fontFamily, page);
         const size = object.fontSize ?? 14;
+        const angle = object.rotation * Math.PI / 180;
+        const offset = object.textBaselineOffset ?? 0;
         page.drawText(object.type === 'comment' ? `Note: ${object.text ?? ''}` : object.text ?? '', {
-          x: object.x, y: object.y, size, font, color: color(object.color), ...common,
-          maxWidth: object.width > 0 ? object.width : undefined,
+          x: object.x - (object.textTopLeft ? Math.sin(angle) * offset : 0),
+          y: object.y + (object.textTopLeft ? Math.cos(angle) * offset : offset),
+          size, font, color: color(object.color), ...common,
+          maxWidth: object.textBaselineOffset === undefined && object.width > 0 ? object.width : undefined,
+          lineHeight: object.textBaselineOffset === undefined ? undefined : size * 1.2,
         });
         break;
       }

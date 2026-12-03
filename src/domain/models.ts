@@ -16,6 +16,8 @@ export interface PdfObject {
   text?: string;
   fontFamily?: string;
   fontSize?: number;
+  textBaselineOffset?: number;
+  textTopLeft?: boolean;
   color?: string;
   fillColor?: string;
   strokeColor?: string;
@@ -29,8 +31,8 @@ export interface PdfObject {
 export interface MetadataPatch { title?: string; author?: string; subject?: string; keywords?: string; creator?: string }
 
 export type PdfOperation =
-  | { kind: 'addObject'; object: PdfObject }
-  | { kind: 'updateObject'; id: string; pageIndex: number; patch: Partial<PdfObject> }
+  | { kind: 'addObject'; object: PdfObject; centerOnPage?: boolean; fitText?: boolean }
+  | { kind: 'updateObject'; id: string; pageIndex: number; patch: Partial<PdfObject>; fitText?: boolean }
   | { kind: 'removeObject'; id: string; pageIndex: number; object?: PdfObject }
   | { kind: 'addPage'; index: number; width?: number; height?: number }
   | { kind: 'removePage'; index: number }

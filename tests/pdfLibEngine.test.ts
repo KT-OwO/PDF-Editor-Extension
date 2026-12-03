@@ -10,6 +10,67 @@ const fixtureFont = ['C:/Windows/Fonts/arial.ttf', '/usr/share/fonts/truetype/de
   .find(path => existsSync(path));
 
 describe('PdfLibEngine', () => {
+  it('starts new text at the clicked top-left anchor on a rotated page', async () => {
+    const input = await PDFDocument.create();
+    input.addPage();
+    const font = await input.embedFont(StandardFonts.Helvetica);
+    const engine = new PdfLibEngine();
+    await engine.open(await input.save());
+    await engine.apply({ kind: 'rotatePage', index: 0, angle: 90 });
+    await engine.apply({
+      kind: 'addObject', fitText: true,
+      object: {
+        id: 'clicked-text', pageIndex: 0, type: 'text', x: 90, y: 200, width: 4, height: 14,
+        rotation: 90, opacity: 1, editable: true, source: 'added', fontSize: 14, text: 'Placed', textTopLeft: true,
+      },
+    });
+    const placed = engine.previewLayout.objects[0]!;
+    expect(placed.x).toBe(90);
+    expect(placed.y).toBe(200);
+    expect(placed.width).toBeCloseTo(font.widthOfTextAtSize('Placed', 14));
+    const output = await PDFDocument.load(await engine.save());
+    const contents = output.getPage(0).node.Contents() as PDFArray;
+    const operators = Buffer.from(decodePDFRawStream(contents.lookup(contents.size() - 1, PDFRawStream)).decode()).toString();
+    const textMatrix = operators.split('\n').find(line => line.endsWith(' Tm'))!.split(' ').map(Number);
+    expect(textMatrix[4]).toBeCloseTo(90 + font.heightAtSize(14, { descender: false }));
+    expect(textMatrix[5]).toBeCloseTo(200);
+  });
+
+  it('fits confirmed text to its longest line while keeping the editing frame anchored at the top left', async () => {
+    const input = await PDFDocument.create();
+    input.addPage([400, 500]);
+    const font = await input.embedFont(StandardFonts.Helvetica);
+    const engine = new PdfLibEngine();
+    await engine.open(await input.save());
+    const object: PdfObject = {
+      id: 'text', pageIndex: 0, type: 'text', x: 90, y: 200, width: 180, height: 16,
+      rotation: 0, opacity: 1, editable: true, source: 'added', fontSize: 14, text: 'Original',
+    };
+    await engine.apply({ kind: 'addObject', object });
+    await engine.apply({ kind: 'updateObject', id: object.id, pageIndex: 0, patch: { text: 'I' }, fitText: true });
+    const short = engine.previewLayout.objects[0]!;
+    expect(short.width).toBeCloseTo(font.widthOfTextAtSize('I', 14));
+    expect(short.x).toBe(90);
+    expect(short.y + short.height).toBeCloseTo(216);
+
+    await engine.apply({
+      kind: 'updateObject', id: object.id, pageIndex: 0, patch: { text: 'Longer line\nShort' }, fitText: true,
+    });
+    const multi = engine.previewLayout.objects[0]!;
+    expect(multi.width).toBeCloseTo(font.widthOfTextAtSize('Longer line', 14));
+    expect(multi.x).toBe(90);
+    expect(multi.y + multi.height).toBeCloseTo(216);
+    expect(multi.height - short.height).toBeCloseTo(14 * 1.2);
+
+    const output = await PDFDocument.load(await engine.save());
+    const contents = output.getPage(0).node.Contents() as PDFArray;
+    const stream = contents.lookup(contents.size() - 1, PDFRawStream);
+    const operators = Buffer.from(decodePDFRawStream(stream).decode()).toString();
+    expect(operators).toMatch(/1 0 0 1 90 [\d.]+ Tm/);
+    expect(operators).toContain('<4C6F6E676572206C696E65> Tj');
+    expect(operators).toContain('<53686F7274> Tj');
+  });
+
   it('writes inserted rectangles and ellipses as stroke-only paths when a fill is absent', async () => {
     const input = await PDFDocument.create();
     input.addPage();

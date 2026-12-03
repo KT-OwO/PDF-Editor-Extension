@@ -3,6 +3,7 @@ import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import type { PdfObject, PdfObjectType, PdfOperation } from '../domain/models';
 import { moveSegmentEndpoint, resizeFromCorner, type ResizeCorner, type SegmentEndpoint } from '../domain/geometry';
 import type { EditorConfig, HostMessage, WebviewMessage } from '../shared/protocol';
+import type { EditorLocale } from '../shared/locale';
 
 declare function acquireVsCodeApi<T = unknown>(): { postMessage(message: WebviewMessage): void; getState(): T | undefined; setState(state: T): void };
 type SelectionTool = 'select-shape' | 'select-text';
@@ -59,7 +60,7 @@ class App {
   private previewRevision = -1;
   private layoutRevision = 0;
   private config?: EditorConfig;
-  private locale: 'en' | 'ja' = 'en';
+  private locale: EditorLocale = document.documentElement.lang === 'ja' ? 'ja' : 'en';
   private objects = new Map<string, PdfObject>();
   private selected?: string;
   private selectedSource?: PdfObject;
@@ -75,12 +76,13 @@ class App {
   private inlineTextMetrics?: CanvasRenderingContext2D;
   private renderedFonts = new Map<string, RenderedFont>();
   private draggingSegment?: string;
+  private awaitingTextInput = false;
 
   constructor() {
     const savedTool = vscode.getState()?.tool;
     if (savedTool && (isSelectionTool(savedTool) || isInsertTool(savedTool))) this.tool = savedTool;
     else this.showSelectionMode = false;
-    this.root.innerHTML = `<div class="loading"><span class="spinner"></span>Loading PDF editor…</div>`;
+    this.root.innerHTML = `<div class="loading"><span class="spinner"></span>${this.tr('Loading PDF editor…', 'PDF エディターを読み込み中…')}</div>`;
     window.addEventListener('message', event => this.receive(event.data as HostMessage));
     window.addEventListener('keydown', event => this.keydown(event));
     vscode.postMessage({ type: 'ready' });
@@ -90,6 +92,7 @@ class App {
     try {
       if (message.type === 'initialize') {
         this.config = message.config; this.locale = message.config.locale; this.zoom = vscode.getState()?.zoom ?? message.config.defaultZoom;
+        document.documentElement.lang = this.locale;
         pdfjs.GlobalWorkerOptions.workerSrc = message.config.workerUri;
         this.build();
         this.originalPdf = await this.loadPdf(message.data);
@@ -100,9 +103,36 @@ class App {
         this.setModified(message.dirty);
       }
       else if (message.type === 'preview') await this.showPreview(message);
+      else if (message.type === 'textInputResult') {
+        this.awaitingTextInput = false;
+        if (message.text && this.pdf && message.placement.pageIndex < this.pdf.numPages) {
+          this.addObject({
+            ...message.placement, type: 'text', text: message.text, textTopLeft: true, width: 4, height: 14,
+          }, true);
+        }
+      }
       else if (message.type === 'command') await this.command(message.command, message.payload);
       else if (message.type === 'error') this.toast(message.message, true);
     } catch (error) { this.toast(error instanceof Error ? error.message : String(error), true); }
+  }
+
+  private tr(en: string, ja: string): string {
+    return this.locale === 'ja' ? ja : en;
+  }
+
+  private pageLabel(page: number): string {
+    return this.tr(`Page ${page}`, `${page} ページ`);
+  }
+
+  private objectLabel(type: PdfObjectType): string {
+    switch (type) {
+      case 'text': return labels[this.locale].text;
+      case 'rectangle': return this.tr('Rectangle', '矩形');
+      case 'ellipse': return this.tr('Ellipse', '円・楕円');
+      case 'line': return this.tr('Line', '直線');
+      case 'arrow': return this.tr('Arrow', '矢印');
+      default: return labels[this.locale].shape;
+    }
   }
 
   private loadPdf(data: ArrayBuffer): Promise<PDFDocumentProxy> {
@@ -149,17 +179,17 @@ class App {
           <option value="select-shape">${modes.shape}</option>
           <option value="select-text">${modes.text}</option>
         </select>
-        ${this.button('text', 'symbol-text', l.text)}
-        <div class="menu shape-picker"><button type="button" data-menu="shape" aria-expanded="false" aria-controls="shape-options">▱ ${l.shape}⌄</button><div id="shape-options" class="menu-items" hidden>${this.menuButton('rectangle', '矩形 / Rectangle')}${this.menuButton('ellipse', '円 / Ellipse')}${this.menuButton('line', '直線 / Line')}${this.menuButton('arrow', '矢印 / Arrow')}</div></div>
-        <span class="separator"></span><button data-action="undo" title="Undo (Ctrl+Z)">↶</button><button data-action="redo" title="Redo">↷</button>
-        <button data-action="find" title="Find (Ctrl+F)">⌕</button><span class="spacer"></span>
-        <button data-action="zoomOut">−</button><select id="zoom" aria-label="${l.zoom}"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option><option value="fit-width">Fit width</option><option value="fit-page">Fit page</option></select><button data-action="zoomIn">＋</button>
+        <button data-tool="text" title="${this.tr('Click the page to place text', 'ページをクリックして文字を配置')}"><span class="codicon codicon-symbol-text"></span>${l.text}</button>
+        <div class="menu shape-picker"><button type="button" data-menu="shape" aria-expanded="false" aria-controls="shape-options">▱ ${l.shape}⌄</button><div id="shape-options" class="menu-items" hidden>${this.menuButton('rectangle')}${this.menuButton('ellipse')}${this.menuButton('line')}${this.menuButton('arrow')}</div></div>
+        <span class="separator"></span><button data-action="undo" title="${this.tr('Undo', '元に戻す')}">↶</button><button data-action="redo" title="${this.tr('Redo', 'やり直す')}">↷</button>
+        <button data-action="find" title="${this.tr('Find', '検索')}">⌕</button><span class="spacer"></span>
+        <button data-action="zoomOut" title="${this.tr('Zoom out', '縮小')}">−</button><select id="zoom" aria-label="${l.zoom}"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option><option value="fit-width">${this.tr('Fit width', '幅に合わせる')}</option><option value="fit-page">${this.tr('Fit page', 'ページ全体を表示')}</option></select><button data-action="zoomIn" title="${this.tr('Zoom in', '拡大')}">＋</button>
         <button class="primary" data-action="save">● ${l.save}</button>
       </header>
-      <div class="searchbar hidden"><input id="search" placeholder="${l.search}"><span id="search-count"></span><button data-action="searchPrev">↑</button><button data-action="searchNext">↓</button><button data-action="closeSearch">×</button></div>
+      <div class="searchbar hidden"><input id="search" placeholder="${l.search}"><span id="search-count"></span><button data-action="searchPrev" title="${this.tr('Previous match', '前の一致')}">↑</button><button data-action="searchNext" title="${this.tr('Next match', '次の一致')}">↓</button><button data-action="closeSearch" title="${this.tr('Close search', '検索を閉じる')}">×</button></div>
       <main><aside class="thumbnails"><div class="panel-title">${l.pages}</div><div id="thumbnail-list"></div><div class="page-actions"><button data-action="addPage" title="${l.addPage}">＋</button><button data-action="deletePage" title="${l.deletePage}">−</button><button data-action="rotatePage" title="${l.rotate}">↻</button><button data-action="duplicatePage" title="${l.duplicate}">⧉</button><button data-action="insertPdf" title="${l.insert}">⇥</button><button data-action="split" title="${l.split}">✂</button></div></aside>
       <section id="workspace" class="workspace"><div id="page-stack"></div></section><aside class="properties"><div class="panel-title">${l.properties}</div><div id="property-content"><p class="muted">${l.noSelection}</p></div></aside></main>
-      <footer><span id="page-status">Page 1 / ${this.pdf?.numPages ?? 0}</span><span id="zoom-status">${Math.round(this.zoom * 100)}%</span><span class="spacer"></span><button data-action="metadata">${l.metadata}</button><span id="save-status">${l.saved}</span></footer>
+      <footer><span id="page-status"></span><span id="zoom-status">${Math.round(this.zoom * 100)}%</span><span class="spacer"></span><button data-action="metadata">${l.metadata}</button><span id="save-status">${l.saved}</span></footer>
       <div id="toast" class="toast hidden"></div></div>`;
     this.installStyles(); this.bind();
     this.setTool(this.tool, this.showSelectionMode);
@@ -167,8 +197,7 @@ class App {
     if (!this.config?.showThumbnails) this.root.querySelector('.thumbnails')?.classList.add('hidden');
   }
 
-  private button(tool: Tool, icon: string, text: string): string { return `<button data-tool="${tool}" class="${this.tool === tool ? 'active' : ''}"><span class="codicon codicon-${icon}"></span>${text}</button>`; }
-  private menuButton(tool: Tool, text: string): string { return `<button data-tool="${tool}">${text}</button>`; }
+  private menuButton(tool: InsertTool): string { return `<button data-tool="${tool}">${this.objectLabel(tool)}</button>`; }
 
   private bind(): void {
     const shapePicker = this.root.querySelector<HTMLElement>('.shape-picker')!;
@@ -227,7 +256,7 @@ class App {
       const viewport = page.getViewport({ scale: this.zoom });
       const wrapper = document.createElement('div'); wrapper.className = 'page-wrapper'; wrapper.dataset.page = String(index); wrapper.style.width = `${viewport.width}px`; wrapper.style.height = `${viewport.height}px`;
       this.pageViews.set(wrapper, page);
-      wrapper.innerHTML = `<canvas></canvas><div class="source-layer"></div><div class="text-layer"></div><div class="form-layer"></div><div class="object-layer"></div><div class="page-placeholder">Page ${index + 1}</div>`;
+      wrapper.innerHTML = `<canvas></canvas><div class="source-layer"></div><div class="text-layer"></div><div class="form-layer"></div><div class="object-layer"></div><div class="page-placeholder">${this.pageLabel(index + 1)}</div>`;
       const previous = this.pageElement(index);
       const previousCanvas = previous?.querySelector('canvas');
       if (previousCanvas && !previous?.querySelector('.page-placeholder') &&
@@ -242,7 +271,7 @@ class App {
       }
       wrapper.onclick = event => this.pageClick(event, page, index); pages.append(wrapper);
       const thumb = document.createElement('button'); thumb.className = 'thumbnail'; thumb.dataset.page = String(index); thumb.draggable = true; thumb.innerHTML = `<canvas></canvas><span>${index + 1}</span>`; thumb.onclick = () => this.goToPage(index);
-      thumb.ondragstart = event => event.dataTransfer?.setData('text/page-index', String(index)); thumb.ondragover = event => event.preventDefault(); thumb.ondrop = event => { event.preventDefault(); const from = Number(event.dataTransfer?.getData('text/page-index')); if (Number.isInteger(from) && from !== index) this.commit({ kind: 'movePage', from, to: index }, 'Move page'); };
+      thumb.ondragstart = event => event.dataTransfer?.setData('text/page-index', String(index)); thumb.ondragover = event => event.preventDefault(); thumb.ondrop = event => { event.preventDefault(); const from = Number(event.dataTransfer?.getData('text/page-index')); if (Number.isInteger(from) && from !== index) this.commit({ kind: 'movePage', from, to: index }, this.tr('Move page', 'ページを移動')); };
       thumbs.append(thumb);
     }
     const scrollTop = workspace.scrollTop;
@@ -327,7 +356,7 @@ class App {
       const [x1, y1, x2, y2] = a.rect; const element = document.createElement('input'); element.className = 'pdf-form'; element.type = a.checkBox || a.radioButton ? 'checkbox' : 'text';
       if (element.type === 'checkbox') element.checked = !!a.fieldValue; else element.value = a.fieldValue ?? '';
       this.position(element, { x: x1, y: y1, width: x2 - x1, height: y2 - y1 } as PdfObject, page.getViewport({ scale: 1 }).height);
-      element.onchange = () => this.commit({ kind: 'formValue', name: a.fieldName, value: element.type === 'checkbox' ? element.checked : element.value }, 'Edit form'); layer.append(element);
+      element.onchange = () => this.commit({ kind: 'formValue', name: a.fieldName, value: element.type === 'checkbox' ? element.checked : element.value }, this.tr('Edit form', 'フォームを編集')); layer.append(element);
     }
   }
 
@@ -505,13 +534,36 @@ class App {
     element.style.left = `${object.x * this.zoom}px`; element.style.top = `${(pageHeight - object.y - object.height) * this.zoom}px`; element.style.width = `${Math.max(object.width * this.zoom, 4)}px`; element.style.height = `${Math.max(object.height * this.zoom, 4)}px`;
   }
 
-  private positionOnPage(element: HTMLElement, bounds: Pick<PdfObject, 'x' | 'y' | 'width' | 'height'>, page: PDFPageProxy): void {
+  private positionOnPage(
+    element: HTMLElement,
+    bounds: Pick<PdfObject, 'x' | 'y' | 'width' | 'height' | 'textTopLeft'> & Partial<Pick<PdfObject, 'rotation'>>,
+    page: PDFPageProxy,
+  ): void {
     const { x, y, width, height } = bounds;
-    const [x1, y1, x2, y2] = page.getViewport({ scale: this.zoom }).convertToViewportRectangle([x, y, x + width, y + height]);
+    const viewport = page.getViewport({ scale: this.zoom });
+    const corners = bounds.textTopLeft
+      ? this.textFrameCorners(x, y, width, height, bounds.rotation ?? 0).map(([px, py]) => viewport.convertToViewportPoint(px, py))
+      : [viewport.convertToViewportPoint(x, y), viewport.convertToViewportPoint(x + width, y + height)];
+    const xs = corners.map(point => point[0]!);
+    const ys = corners.map(point => point[1]!);
+    const x1 = Math.min(...xs);
+    const x2 = Math.max(...xs);
+    const y1 = Math.min(...ys);
+    const y2 = Math.max(...ys);
     element.style.left = `${Math.min(x1!, x2!)}px`;
     element.style.top = `${Math.min(y1!, y2!)}px`;
     element.style.width = `${Math.max(Math.abs(x2! - x1!), 4)}px`;
     element.style.height = `${Math.max(Math.abs(y2! - y1!), 4)}px`;
+  }
+
+  private textFrameCorners(x: number, y: number, width: number, height: number, rotation: number): [number, number][] {
+    const angle = rotation * Math.PI / 180;
+    const rightX = width * Math.cos(angle);
+    const rightY = width * Math.sin(angle);
+    const downX = height * Math.sin(angle);
+    const downY = -height * Math.cos(angle);
+    return [[x, y], [x + rightX, y + rightY], [x + downX, y + downY],
+      [x + rightX + downX, y + rightY + downY]];
   }
 
   private pageClick(event: MouseEvent, page: PDFPageProxy, index: number): void {
@@ -520,15 +572,21 @@ class App {
     const rect = this.pageElement(index)!.getBoundingClientRect();
     const [x, y] = page.getViewport({ scale: this.zoom }).convertToPdfPoint(event.clientX - rect.left, event.clientY - rect.top) as [number, number];
     if (this.tool === 'text') {
-      vscode.postMessage({ type: 'inputObjectText', pageIndex: index, x, y: y - 24 });
+      if (!this.awaitingTextInput) {
+        this.awaitingTextInput = true;
+        vscode.postMessage({
+          type: 'inputObjectText',
+          placement: { pageIndex: index, x, y, rotation: ((page.rotate % 360) + 360) % 360 },
+        });
+      }
       return;
     }
     this.addObject({ pageIndex: index, type: this.tool, x, y: y - 70, width: 120, height: 70, strokeColor: '#000000' });
   }
 
-  private addObject(partial: Partial<PdfObject> & Pick<PdfObject, 'x' | 'y' | 'width' | 'height'> & { type: InsertTool }): void {
+  private addObject(partial: Partial<PdfObject> & Pick<PdfObject, 'x' | 'y' | 'width' | 'height'> & { type: InsertTool }, fitText = false): void {
     const object: PdfObject = { pageIndex: this.currentPage, rotation: 0, opacity: 1, editable: true, color: '#111111', fontSize: 14, strokeWidth: 1, ...partial, id: crypto.randomUUID(), source: 'added', originalBounds: undefined };
-    this.commit({ kind: 'addObject', object }, `Add ${object.type}`);
+    this.commit({ kind: 'addObject', object, fitText }, this.tr(`Add ${this.objectLabel(object.type)}`, `${this.objectLabel(object.type)}を追加`));
     this.setTool(selectionToolFor(object.type));
     this.select(object.id);
   }
@@ -651,7 +709,7 @@ class App {
       for (const line of lines) textWidth = Math.max(textWidth, metrics.measureText(line).width);
     }
     const availableWidth = Math.max(4, pageBounds.width - pageLeft);
-    const desiredWidth = Math.max(objectWidth, fontSize * 2, Math.ceil(textWidth) + 4);
+    const desiredWidth = Math.max(fontSize, metrics ? Math.ceil(textWidth) + 4 : objectWidth);
     input.style.width = `${Math.min(availableWidth, desiredWidth)}px`;
     const lineHeight = Math.ceil(fontSize * 1.2);
     const availableHeight = Math.max(lineHeight + 2, pageBounds.height - pageTop);
@@ -669,10 +727,10 @@ class App {
       const safeValue = String(value ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
       return `<label>${label}<input data-property="${name}" type="${type}" value="${safeValue}"></label>`;
     };
-    panel.innerHTML = `<div class="type-badge">${object.type}${object.source === 'existing' ? ' · PDF' : ''}</div>
-      ${object.type === 'text' ? field('text', 'Text', 'text') + field('fontFamily', 'Font', 'text') + field('fontSize', 'Size') + field('color', 'Color', 'color') + field('characterSpacing', 'Spacing') : ''}
-      ${object.type !== 'text' ? field('fillColor', 'Fill', 'color', object.fillColor ?? '#ffffff') + field('strokeColor', 'Stroke', 'color', object.strokeColor ?? '#000000') + field('strokeWidth', 'Line width') : ''}
-      ${field('x', 'X')}${field('y', 'Y')}${field('width', 'Width')}${field('height', 'Height')}${field('rotation', 'Rotation')}${field('opacity', 'Opacity', 'number')}
+    panel.innerHTML = `<div class="type-badge">${this.objectLabel(object.type)}${object.source === 'existing' ? ' · PDF' : ''}</div>
+      ${object.type === 'text' ? field('text', l.text, 'text') + field('fontFamily', this.tr('Font', 'フォント'), 'text') + field('fontSize', this.tr('Size', 'サイズ')) + field('color', this.tr('Color', '文字色'), 'color') + field('characterSpacing', this.tr('Spacing', '文字間隔')) : ''}
+      ${object.type !== 'text' ? field('fillColor', this.tr('Fill', '塗りつぶし'), 'color', object.fillColor ?? '#ffffff') + field('strokeColor', this.tr('Stroke', '線色'), 'color', object.strokeColor ?? '#000000') + field('strokeWidth', this.tr('Line width', '線幅')) : ''}
+      ${field('x', 'X')}${field('y', 'Y')}${field('width', this.tr('Width', '幅'))}${field('height', this.tr('Height', '高さ'))}${field('rotation', this.tr('Rotation', '回転'))}${field('opacity', this.tr('Opacity', '不透明度'), 'number')}
       <div class="property-actions"><button data-prop-action="duplicate">${l.copy}</button><button data-prop-action="front">${l.front}</button><button data-prop-action="back">${l.back}</button><button class="danger" data-prop-action="delete">${l.delete}</button></div>`;
     panel.querySelectorAll<HTMLInputElement>('[data-property]').forEach(input => {
       input.oninput = () => {
@@ -689,12 +747,13 @@ class App {
     const originalBounds = object.originalBounds ?? (object.source === 'existing'
       ? { x: object.x, y: object.y, width: object.width, height: object.height } : undefined);
     const updated = { ...object, originalBounds, [key]: value };
-    this.commit({ kind: 'updateObject', id: object.id, pageIndex: object.pageIndex, patch: updated }, `Change ${String(key)}`);
+    const fitText = object.type === 'text' && (key === 'text' || key === 'fontSize' || key === 'fontFamily');
+    this.commit({ kind: 'updateObject', id: object.id, pageIndex: object.pageIndex, patch: updated, fitText }, this.tr('Edit object properties', 'オブジェクトのプロパティを編集'));
   }
 
   private propertyAction(action: string): void {
     const object = this.selectedObject; if (!object?.editable || !isInsertTool(object.type)) return;
-    if (action === 'delete') { this.select(undefined); this.commit({ kind: 'removeObject', id: object.id, pageIndex: object.pageIndex, object }, 'Delete object'); }
+    if (action === 'delete') { this.select(undefined); this.commit({ kind: 'removeObject', id: object.id, pageIndex: object.pageIndex, object }, this.tr('Delete object', 'オブジェクトを削除')); }
     else if (action === 'duplicate') { this.addObject({ ...object, type: object.type, x: object.x + 10, y: object.y - 10 }); }
     else this.updateSelected('zIndex', (object.zIndex ?? 0) + (action === 'front' ? 1 : -1));
   }
@@ -757,7 +816,8 @@ class App {
           window.addEventListener('click', suppressClick, { capture: true, once: true });
           setTimeout(() => window.removeEventListener('click', suppressClick, true), 0);
         }
-        const label = endpoint ? 'Move line endpoint' : corner ? 'Resize object' : 'Move object';
+        const label = endpoint ? this.tr('Move line endpoint', '端点を移動')
+          : corner ? this.tr('Resize object', 'サイズを変更') : this.tr('Move object', 'オブジェクトを移動');
         this.commit({ kind: 'updateObject', id: object.id, pageIndex: object.pageIndex, patch: updated }, label);
         this.renderProperties();
       }
@@ -782,23 +842,19 @@ class App {
 
   private async action(action: string): Promise<void> {
     if (action === 'save') vscode.postMessage({ type: 'save' }); else if (action === 'undo' || action === 'redo') vscode.postMessage({ type: 'hostCommand', command: action }); else if (action === 'find') this.toggleSearch(true); else if (action === 'closeSearch') this.toggleSearch(false);
-    else if (action === 'zoomIn') this.setZoom(this.zoom + 0.25); else if (action === 'zoomOut') this.setZoom(this.zoom - 0.25); else if (action === 'addPage') this.commit({ kind: 'addPage', index: (this.pdf?.numPages ?? 1) }, 'Add page');
-    else if (action === 'deletePage') this.commit({ kind: 'removePage', index: this.currentPage }, 'Delete page'); else if (action === 'rotatePage') this.commit({ kind: 'rotatePage', index: this.currentPage, angle: 90 }, 'Rotate page');
-    else if (action === 'duplicatePage') this.commit({ kind: 'duplicatePage', index: this.currentPage }, 'Duplicate page'); else if (action === 'insertPdf') vscode.postMessage({ type: 'selectPdfToInsert' });
+    else if (action === 'zoomIn') this.setZoom(this.zoom + 0.25); else if (action === 'zoomOut') this.setZoom(this.zoom - 0.25); else if (action === 'addPage') this.commit({ kind: 'addPage', index: (this.pdf?.numPages ?? 1) }, labels[this.locale].addPage);
+    else if (action === 'deletePage') this.commit({ kind: 'removePage', index: this.currentPage }, labels[this.locale].deletePage); else if (action === 'rotatePage') this.commit({ kind: 'rotatePage', index: this.currentPage, angle: 90 }, this.tr('Rotate page', 'ページを回転'));
+    else if (action === 'duplicatePage') this.commit({ kind: 'duplicatePage', index: this.currentPage }, this.tr('Duplicate page', 'ページを複製')); else if (action === 'insertPdf') vscode.postMessage({ type: 'selectPdfToInsert' });
     else if (action === 'split') this.split(); else if (action === 'metadata') this.metadata(); else if (action === 'searchNext' || action === 'searchPrev') this.cycleSearch(action === 'searchNext' ? 1 : -1);
   }
 
   private async command(command: string, payload?: unknown): Promise<void> {
     if (command === 'zoomIn' || command === 'zoomOut' || command === 'find' || command === 'split' || command === 'metadata') await this.action(command);
-    else if (command === 'addTextObject') {
-      const object = payload as { pageIndex: number; x: number; y: number; text: string };
-      this.addObject({ ...object, type: 'text', width: 180, height: 24 });
-    }
-    else if (command === 'insertPdfData') this.commit({ kind: 'insertPdf', index: this.currentPage + 1, data: String(payload) }, 'Insert PDF');
+    else if (command === 'insertPdfData') this.commit({ kind: 'insertPdf', index: this.currentPage + 1, data: String(payload) }, labels[this.locale].insert);
     else if (command === 'replaceAll') this.replaceAll();
-    else if (command === 'flattenForms') this.commit({ kind: 'flattenForms' }, 'Flatten forms');
-    else if (command === 'resizePage') { const value = prompt('Page size: width,height (PDF points)', '595.28,841.89'); if (value) { const [width, height] = value.split(',').map(Number); if (width && height) this.commit({ kind: 'resizePage', index: this.currentPage, width, height }, 'Resize page'); } }
-    else if (command === 'cropPage') { const value = prompt('Crop box: x,y,width,height (PDF points)'); if (value) { const [x, y, width, height] = value.split(',').map(Number); if ([x,y,width,height].every(Number.isFinite) && width! > 0 && height! > 0) this.commit({ kind: 'cropPage', index: this.currentPage, x: x!, y: y!, width: width!, height: height! }, 'Crop page'); } }
+    else if (command === 'flattenForms') this.commit({ kind: 'flattenForms' }, this.tr('Flatten forms', 'フォームを固定化'));
+    else if (command === 'resizePage') { const value = prompt(this.tr('Page size: width,height (PDF points)', 'ページサイズ（幅,高さ、単位はポイント）'), '595.28,841.89'); if (value) { const [width, height] = value.split(',').map(Number); if (width && height) this.commit({ kind: 'resizePage', index: this.currentPage, width, height }, this.tr('Resize page', 'ページのサイズを変更')); } }
+    else if (command === 'cropPage') { const value = prompt(this.tr('Crop box: x,y,width,height (PDF points)', '切り抜き範囲（X,Y,幅,高さ、単位はポイント）')); if (value) { const [x, y, width, height] = value.split(',').map(Number); if ([x,y,width,height].every(Number.isFinite) && width! > 0 && height! > 0) this.commit({ kind: 'cropPage', index: this.currentPage, x: x!, y: y!, width: width!, height: height! }, this.tr('Crop page', 'ページを切り抜く')); } }
   }
 
   private replaceAll(): void {
@@ -808,13 +864,14 @@ class App {
       if (!(element.textContent ?? '').includes(find) || !element.dataset.object) continue; const object = JSON.parse(element.dataset.object) as PdfObject; object.text = (object.text ?? '').split(find).join(replacement); operations.push({ kind: 'updateObject', id: object.id, pageIndex: object.pageIndex, patch: object });
     }
     if (!operations.length) return this.toast(this.locale === 'ja' ? '一致するテキストがありません。' : 'No matching text.');
-    this.commitEdits(operations, 'Replace all text');
-    this.toast(`${operations.length} replacement(s)`);
+    this.commitEdits(operations, this.tr('Replace all text', '文字列を一括置換'));
+    this.toast(this.tr(`Replaced ${operations.length} matches`, `${operations.length} 件を置換しました。`));
   }
 
   private setTool(tool: Tool, showSelectionMode = true): void {
     if (tool !== this.tool) this.select(undefined);
     this.tool = tool;
+    this.root.classList.toggle('placing-text', tool === 'text');
     this.showSelectionMode = showSelectionMode && isSelectionTool(tool);
     this.root.dataset.selectionMode = isSelectionTool(tool) ? tool : '';
     const dropdown = this.root.querySelector<HTMLSelectElement>('#selection-mode')!;
@@ -837,7 +894,13 @@ class App {
   private fitPage(): void { const workspace = this.root.querySelector<HTMLElement>('#workspace'); const page = this.pageElement(this.currentPage); if (workspace && page) this.setZoom(this.zoom * Math.min((workspace.clientWidth - 48) / page.clientWidth, (workspace.clientHeight - 48) / page.clientHeight)); }
   private goToPage(index: number): void { this.currentPage = index; this.pageElement(index)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); this.updatePageStatus(); }
   private trackPage(): void { const workspace = this.root.querySelector<HTMLElement>('#workspace')!; let nearest = this.currentPage, distance = Infinity; this.root.querySelectorAll<HTMLElement>('.page-wrapper').forEach(page => { const d = Math.abs(page.offsetTop - workspace.scrollTop - 16); if (d < distance) { distance = d; nearest = Number(page.dataset.page); } }); if (nearest !== this.currentPage) { this.currentPage = nearest; this.updatePageStatus(); } }
-  private updatePageStatus(): void { this.root.querySelector('#page-status')!.textContent = `Page ${this.currentPage + 1} / ${this.pdf?.numPages ?? 0}`; this.root.querySelectorAll('.thumbnail').forEach(element => element.classList.toggle('active', Number((element as HTMLElement).dataset.page) === this.currentPage)); this.storeViewState(); }
+  private updatePageStatus(): void {
+    const current = this.currentPage + 1;
+    const total = this.pdf?.numPages ?? 0;
+    this.root.querySelector('#page-status')!.textContent = this.tr(`${this.pageLabel(current)} / ${total}`, `${current} / ${total} ページ`);
+    this.root.querySelectorAll('.thumbnail').forEach(element => element.classList.toggle('active', Number((element as HTMLElement).dataset.page) === this.currentPage));
+    this.storeViewState();
+  }
   private pageElement(index: number): HTMLElement | null { return this.root.querySelector(`.page-wrapper[data-page="${index}"]`); }
   private setModified(value: boolean): void { const status = this.root.querySelector('#save-status'); if (status) status.textContent = value ? labels[this.locale].modified : labels[this.locale].saved; }
 
@@ -845,10 +908,10 @@ class App {
   private search(): void { const query = this.root.querySelector<HTMLInputElement>('#search')!.value.toLocaleLowerCase(); let count = 0; this.root.querySelectorAll<HTMLElement>('.pdf-text').forEach(element => { const hit = !!query && (element.textContent ?? '').toLocaleLowerCase().includes(query); element.classList.toggle('search-hit', hit); if (hit) count++; }); this.root.querySelector('#search-count')!.textContent = String(count); }
   private cycleSearch(direction: number): void { const hits = [...this.root.querySelectorAll<HTMLElement>('.search-hit')]; if (!hits.length) return; const current = hits.findIndex(value => value.classList.contains('current')); hits.forEach(value => value.classList.remove('current')); const next = hits[(current + direction + hits.length) % hits.length]!; next.classList.add('current'); next.scrollIntoView({ block: 'center' }); }
 
-  private split(): void { const input = prompt(this.locale === 'ja' ? '抽出ページ（例: 1-3,5）' : 'Pages to extract (e.g. 1-3,5)'); if (!input || !this.pdf) return; const indices = this.parsePages(input, this.pdf.numPages); if (!indices.length) return this.toast('No valid pages.', true); vscode.postMessage({ type: 'exportPages', pages: indices }); }
+  private split(): void { const input = prompt(this.tr('Pages to extract (e.g. 1-3,5)', '抽出ページ（例: 1-3,5）')); if (!input || !this.pdf) return; const indices = this.parsePages(input, this.pdf.numPages); if (!indices.length) return this.toast(this.tr('No valid pages.', '有効なページが指定されていません。'), true); vscode.postMessage({ type: 'exportPages', pages: indices }); }
   private parsePages(value: string, max: number): number[] { const result = new Set<number>(); value.split(',').forEach(part => { const match = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(part); if (!match) return; const start = Number(match[1]), end = Number(match[2] ?? match[1]); for (let page = Math.min(start, end); page <= Math.max(start, end); page++) if (page >= 1 && page <= max) result.add(page - 1); }); return [...result]; }
-  private metadata(): void { const title = prompt('Title'); if (title === null) return; const author = prompt('Author') ?? ''; const subject = prompt('Subject') ?? ''; const keywords = prompt('Keywords (comma separated)') ?? ''; vscode.postMessage({ type: 'metadata', patch: { title, author, subject, keywords } }); }
-  private keydown(event: KeyboardEvent): void { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); this.toggleSearch(true); } else if (event.key === 'Delete' && this.selected && !(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement)) { event.preventDefault(); this.propertyAction('delete'); } else if (event.key === 'Escape') this.select(undefined); }
+  private metadata(): void { const title = prompt(this.tr('Title', 'タイトル')); if (title === null) return; const author = prompt(this.tr('Author', '作成者')) ?? ''; const subject = prompt(this.tr('Subject', '件名')) ?? ''; const keywords = prompt(this.tr('Keywords (comma separated)', 'キーワード（カンマ区切り）')) ?? ''; vscode.postMessage({ type: 'metadata', patch: { title, author, subject, keywords } }); }
+  private keydown(event: KeyboardEvent): void { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); this.toggleSearch(true); } else if (event.key === 'Delete' && this.selected && !(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement)) { event.preventDefault(); this.propertyAction('delete'); } else if (event.key === 'Escape') { if (this.tool === 'text') this.setTool('select-text'); else this.select(undefined); } }
   private toast(message: string, error = false): void { const toast = this.root.querySelector<HTMLElement>('#toast'); if (!toast) { vscode.postMessage({ type: 'alert', level: error ? 'error' : 'info', message }); return; } toast.textContent = message; toast.className = `toast${error ? ' error' : ''}`; setTimeout(() => toast.classList.add('hidden'), 4000); }
 
   private installStyles(): void {
@@ -885,6 +948,8 @@ class App {
       }
       .resizing-shape, .resizing-shape * { cursor: var(--shape-resize-cursor) !important; }
       #selection-mode { height: 30px; }
+      .placing-text .page-wrapper { cursor: text; }
+      .placing-text .pdf-form { pointer-events: none; }
       .shape-picker > .menu-items[hidden] { display: none; }
       .shape-picker > .menu-items:not([hidden]) { display: grid; }
       .segment-controls { position: absolute; inset: 0; pointer-events: none; }
@@ -935,6 +1000,7 @@ class App {
         scrollbar-width: none;
         background: white;
         line-height: 1.2;
+        text-align: left;
         user-select: text;
       }
       .pdf-text, .source-object, .pdf-object { pointer-events: none; }

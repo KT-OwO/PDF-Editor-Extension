@@ -19,7 +19,7 @@ View, edit, and save PDF files directly in the VS Code editor without converting
 
 1. Click a PDF file to open it in `PDF Editor`. If another viewer opens by default, right-click the editor tab, choose **Reopen Editor With**, and select **PDF Editor**.
 2. Use the toolbar dropdown to switch selection modes. In **Select text** mode, double-click text to edit it in place. Press `Enter` or click outside the input to apply the change to the PDF preview. Press `Shift+Enter` to insert a line break or `Esc` to cancel. In **Select shapes** mode, click a shape to select it.
-3. Choose an insertion tool and click where you want to place the object on the page. Drag a corner handle to resize a rectangle, circle, or ellipse. The cursor changes to a double-headed arrow over the handle. Drag the middle of a line or arrow to move it, or drag either endpoint to change its length or direction.
+3. Choose **Text** and click the placement point on the page. Enter your text and press `Enter` to place a frame fitted to the text, with its top-left corner at the point you clicked. To add a shape, choose an insertion tool and click where you want to place it. Drag a corner handle to resize a rectangle, circle, or ellipse. The cursor changes to a double-headed arrow over the handle. Drag the middle of a line or arrow to move it, or drag either endpoint to change its length or direction.
 4. Press `Ctrl+S` or `Cmd+S` to save. VS Code's standard Undo, Redo, and Auto Save settings apply.
 
 To create, merge, or extract a PDF or edit its metadata, search for `PDF Editor` in the Command Palette.
@@ -31,9 +31,10 @@ To create, merge, or extract a PDF or edit its metadata, search for `PDF Editor`
 | `pdfEditor.defaultZoom` | Initial zoom level |
 | `pdfEditor.renderQuality` | Canvas rendering density |
 | `pdfEditor.showThumbnails` | Whether to show thumbnails by default |
-| `pdfEditor.locale` | UI language (`auto`, `en`, or `ja`) |
 | `pdfEditor.maxFileSizeMB` | File size threshold for a large-file warning |
 | `pdfEditor.backupEnabled` | Whether to back up unsaved edits |
+
+The extension uses Japanese when the VS Code display language is Japanese. It uses English for all other display languages.
 
 ## Security and limitations
 
